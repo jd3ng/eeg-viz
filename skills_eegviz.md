@@ -10,6 +10,12 @@ pip install -r requirements.txt
 python main.py  # desktop GUI — two patients side by side
 python web_server.py # web GUI  — open http://127.0.0.1:8000
 
+Subject create, update, and delete require admin credentials from environment
+variables. Set `ADMIN_USERNAME` and `ADMIN_PASSWORD` in the Render environment
+and in the local environment before starting the app. Do not put credentials in
+`config.yaml` or commit them to source control. The browser uses a session that
+expires after eight hours; the desktop app stays authenticated until it exits.
+
 ## Code Structure
 
 config.yaml ─► config.py

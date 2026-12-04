@@ -26,6 +26,35 @@ from electrode_map import ElectrodeMap
 from data_manager import DataManager
 from backend import EEGBackend
 from coherence_plot_tab import CoherencePlotTab
+from auth import admin_credentials_configured, verify_admin_credentials
+
+
+class AdminLoginDialog(QDialog):
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Admin Login")
+        form = QFormLayout(self)
+        self.username = QLineEdit()
+        self.password = QLineEdit()
+        self.password.setEchoMode(QLineEdit.EchoMode.Password)
+        form.addRow("Username:", self.username)
+        form.addRow("Password:", self.password)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+
+    def accept(self):
+        if verify_admin_credentials(self.username.text(), self.password.text()):
+            self.password.clear()
+            super().accept()
+            return
+        self.password.clear()
+        QMessageBox.warning(self, "Admin Login", "Invalid username or password.")
 
 
 class SubjectInfoDialog(QDialog):
@@ -199,6 +228,7 @@ class MainWindow(QMainWindow):
         # Backend shares the same DataManager (workbooks loaded once) and
         # powers the coherence plot tab — the same surface a web front-end uses.
         self.backend = EEGBackend(config, data=self.data_manager)
+        self._admin_authenticated = False
         subjects = self.data_manager.get_subjects()
 
         # -------------------------
@@ -359,7 +389,25 @@ class MainWindow(QMainWindow):
             return None
         return next(record for record in records if record["subject"] == name)
 
+    def _ensure_admin_authenticated(self):
+        if self._admin_authenticated:
+            return True
+        if not admin_credentials_configured():
+            QMessageBox.critical(
+                self,
+                "Admin Authentication Unavailable",
+                "Set ADMIN_USERNAME and ADMIN_PASSWORD before managing subjects.",
+            )
+            return False
+        dialog = AdminLoginDialog(self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return False
+        self._admin_authenticated = True
+        return True
+
     def upload_subject(self):
+        if not self._ensure_admin_authenticated():
+            return
         dialog = SubjectInfoDialog(self)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
@@ -404,6 +452,8 @@ class MainWindow(QMainWindow):
         )
 
     def update_subject(self):
+        if not self._ensure_admin_authenticated():
+            return
         record = self._prompt_subject()
         if record is None:
             return
@@ -430,6 +480,8 @@ class MainWindow(QMainWindow):
         )
 
     def delete_subject(self):
+        if not self._ensure_admin_authenticated():
+            return
         record = self._prompt_subject()
         if record is None:
             return

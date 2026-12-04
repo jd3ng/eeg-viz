@@ -78,6 +78,15 @@
   }
   dialog::backdrop { background: rgba(0, 0, 0, 0.75); }
   dialog h2 { margin-top: 0; font-size: 18px; }
+  dialog.loading-dialog {
+    width: auto;
+    max-height: none;
+    overflow: visible;
+    padding: 0;
+    border: 0;
+    background: transparent;
+  }
+  dialog.loading-dialog::backdrop { background: rgba(0, 0, 0, 0.8); }
   .form-row { display: grid; gap: 6px; margin: 12px 0; }
   .form-row[hidden] { display: none; }
   .form-row input, .form-row select, .form-row textarea {
@@ -93,16 +102,7 @@
   .diagnosis-options label { display: flex; gap: 5px; align-items: center; }
   .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
   .dialog-error { color: #ff6b6b; }
-  #loading-overlay {
-    position: fixed;
-    inset: 0;
-    z-index: 1000;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    background: rgba(0, 0, 0, 0.8);
-  }
-  #loading-overlay[hidden] { display: none; }
+  #admin-logout[hidden] { display: none; }
   .loading-card {
     display: grid;
     justify-items: center;
@@ -112,6 +112,12 @@
     border-radius: 8px;
     background: #1c1c1c;
   }
+  .loading-progress {
+    width: min(320px, 70vw);
+    height: 12px;
+    accent-color: #7ab8ff;
+  }
+  .loading-progress-label { font-variant-numeric: tabular-nums; }
   .spinner {
     width: 36px;
     height: 36px;
@@ -169,9 +175,12 @@
   <div style="padding: 10px 16px; display:flex; gap:10px;">
     <button id="view-head">Head Models</button>
     <button id="view-coherence">Line Plots</button>
-    <button id="upload-subject">Upload Subject</button>
-    <button id="update-subject">Update Subject Info</button>
-    <button id="delete-subject">Delete Subject</button>
+    <button id="admin-login" type="button">Admin Login</button>
+    <span id="admin-status" role="status">Checking admin access...</span>
+    <button id="admin-logout" type="button" hidden>Logout</button>
+    <button id="upload-subject" type="button" disabled>Upload Subject</button>
+    <button id="update-subject" type="button" disabled>Update Subject Info</button>
+    <button id="delete-subject" type="button" disabled>Delete Subject</button>
   </div>
 </header>
 
@@ -238,6 +247,26 @@
   </div>
 </div>
 
+<dialog id="admin-login-dialog">
+  <form id="admin-login-form">
+    <h2>Admin Login</h2>
+    <div class="form-row">
+      <label for="admin-username">Username</label>
+      <input id="admin-username" name="username" autocomplete="username" required>
+    </div>
+    <div class="form-row">
+      <label for="admin-password">Password</label>
+      <input id="admin-password" name="password" type="password"
+        autocomplete="current-password" required>
+    </div>
+    <div id="admin-login-error" class="dialog-error"></div>
+    <div class="dialog-actions">
+      <button type="submit" id="admin-login-submit">Sign In</button>
+      <button type="button" id="cancel-admin-login">Cancel</button>
+    </div>
+  </form>
+</dialog>
+
 <dialog id="subject-dialog">
   <form id="subject-form">
     <h2 id="subject-dialog-title">Upload Subject</h2>
@@ -296,12 +325,15 @@
   </form>
 </dialog>
 
-<div id="loading-overlay" hidden>
+<dialog id="loading-dialog" class="loading-dialog" aria-label="Processing" aria-live="polite">
   <div class="loading-card">
-    <div class="spinner"></div>
+    <div class="spinner" aria-hidden="true"></div>
     <div id="loading-message">Calculating metrics and updating the database...</div>
+    <progress id="loading-progress" class="loading-progress" max="100" value="0"
+      aria-label="Estimated progress"></progress>
+    <div class="loading-progress-label">Estimated progress: <span id="loading-percent">0%</span></div>
   </div>
-</div>
+</dialog>
 
 <script>
 const SVGNS = "http://www.w3.org/2000/svg";
@@ -939,7 +971,85 @@ const editSubjectSelect = document.getElementById("edit-subject");
 const subjectNameInput = document.getElementById("subject-name");
 const edfFilesInput = document.getElementById("edf-files");
 const deleteDialog = document.getElementById("delete-dialog");
+const adminLoginDialog = document.getElementById("admin-login-dialog");
+const adminLoginForm = document.getElementById("admin-login-form");
 let subjectDialogMode = "create";
+let loadingProgressTimer = null;
+let adminAuthenticated = false;
+let adminAuthConfigured = false;
+
+function updateAdminControls() {
+  for (const id of ["upload-subject", "update-subject", "delete-subject"]) {
+    document.getElementById(id).disabled = !adminAuthenticated;
+  }
+  document.getElementById("admin-login").hidden = adminAuthenticated;
+  document.getElementById("admin-login").disabled = !adminAuthConfigured;
+  document.getElementById("admin-logout").hidden = !adminAuthenticated;
+  document.getElementById("admin-status").textContent = !adminAuthConfigured
+    ? "Admin authentication is not configured"
+    : adminAuthenticated ? "Admin signed in" : "Login required";
+}
+
+async function refreshAdminStatus() {
+  try {
+    const response = await fetch("/api/auth/status", { cache: "no-store" });
+    if (!response.ok) {
+      throw new Error(
+        `HTTP ${response.status} from /api/auth/status. Restart or redeploy the server with admin-auth support.`
+      );
+    }
+    const state = await response.json();
+    adminAuthConfigured = Boolean(state.configured);
+    adminAuthenticated = Boolean(state.authenticated);
+    updateAdminControls();
+  } catch (error) {
+    adminAuthConfigured = false;
+    adminAuthenticated = false;
+    updateAdminControls();
+    document.getElementById("admin-status").textContent =
+      `Admin status unavailable: ${error.message}`;
+  }
+}
+
+async function submitAdminLogin(event) {
+  event.preventDefault();
+  const submitButton = document.getElementById("admin-login-submit");
+  const errorElement = document.getElementById("admin-login-error");
+  submitButton.disabled = true;
+  errorElement.textContent = "";
+  try {
+    const response = await fetch("/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        username: document.getElementById("admin-username").value,
+        password: document.getElementById("admin-password").value,
+      }),
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || "Admin login failed.");
+    adminAuthenticated = true;
+    adminLoginForm.reset();
+    adminLoginDialog.close();
+    updateAdminControls();
+  } catch (error) {
+    errorElement.textContent = error.message;
+  } finally {
+    submitButton.disabled = false;
+  }
+}
+
+async function logoutAdmin() {
+  try {
+    const response = await fetch("/api/auth/logout", { method: "POST" });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || "Admin logout failed.");
+    adminAuthenticated = false;
+    updateAdminControls();
+  } catch (error) {
+    document.getElementById("admin-status").textContent = error.message;
+  }
+}
 
 function sortedSubjects() {
   return [...OPTIONS.subjects].sort((a, b) => {
@@ -996,6 +1106,10 @@ function populateSubjectForm(record) {
 }
 
 function openSubjectDialog(mode) {
+  if (!adminAuthenticated) {
+    if (adminAuthConfigured) adminLoginDialog.showModal();
+    return;
+  }
   subjectDialogMode = mode;
   subjectForm.reset();
   document.getElementById("subject-error").textContent = "";
@@ -1024,8 +1138,39 @@ function openSubjectDialog(mode) {
 }
 
 function setLoading(visible, message) {
-  document.getElementById("loading-overlay").hidden = !visible;
+  const dialog = document.getElementById("loading-dialog");
+  const progress = document.getElementById("loading-progress");
+  const percent = document.getElementById("loading-percent");
   if (message) document.getElementById("loading-message").textContent = message;
+  if (visible) {
+    if (!dialog.open) dialog.showModal();
+    progress.value = 0;
+    percent.textContent = "0%";
+    if (loadingProgressTimer !== null) clearInterval(loadingProgressTimer);
+    loadingProgressTimer = setInterval(() => {
+      if (progress.value >= 90) return;
+      progress.value = Math.min(90, progress.value + Math.max(1, (90 - progress.value) * 0.04));
+      percent.textContent = `${Math.floor(progress.value)}%`;
+    }, 300);
+  } else {
+    if (loadingProgressTimer !== null) {
+      clearInterval(loadingProgressTimer);
+      loadingProgressTimer = null;
+    }
+    if (dialog.open) dialog.close();
+    progress.value = 0;
+    percent.textContent = "0%";
+  }
+}
+
+async function completeLoading() {
+  if (loadingProgressTimer !== null) {
+    clearInterval(loadingProgressTimer);
+    loadingProgressTimer = null;
+  }
+  document.getElementById("loading-progress").value = 100;
+  document.getElementById("loading-percent").textContent = "100%";
+  await new Promise(resolve => setTimeout(resolve, 350));
 }
 
 async function submitSubjectForm(event) {
@@ -1065,13 +1210,20 @@ async function submitSubjectForm(event) {
       response = await fetch(url, { method, body: formData });
     }
     const result = await response.json();
-    if (!response.ok) throw new Error(result.error || "Subject update failed.");
+    if (!response.ok) {
+      if (response.status === 401) {
+        adminAuthenticated = false;
+        updateAdminControls();
+      }
+      throw new Error(result.error || "Subject update failed.");
+    }
     OPTIONS = result;
     refreshSubjectSelectors();
     subjectDialog.close();
     err.textContent = "";
     refresh();
     await loadCoherencePlots();
+    await completeLoading();
   } catch (error) {
     document.getElementById("subject-error").textContent = error.message;
   } finally {
@@ -1089,13 +1241,20 @@ async function submitDeleteForm(event) {
       method: "DELETE"
     });
     const result = await response.json();
-    if (!response.ok) throw new Error(result.error || "Subject deletion failed.");
+    if (!response.ok) {
+      if (response.status === 401) {
+        adminAuthenticated = false;
+        updateAdminControls();
+      }
+      throw new Error(result.error || "Subject deletion failed.");
+    }
     OPTIONS = result;
     refreshSubjectSelectors();
     deleteDialog.close();
     err.textContent = "";
     refresh();
     await loadCoherencePlots();
+    await completeLoading();
   } catch (error) {
     document.getElementById("delete-error").textContent = error.message;
   } finally {
@@ -1107,6 +1266,7 @@ async function init() {
   try {
     OPTIONS = await (await fetch("/api/options")).json();
     LAYOUT = await (await fetch("/api/layout")).json();
+    await refreshAdminStatus();
     renderLobes();
     renderDiagnosisOptions();
 
@@ -1180,6 +1340,13 @@ async function init() {
     document.getElementById("post-subject").onchange = loadCoherencePlots;
     document.getElementById("control-subject").onchange = loadCoherencePlots;
     document.getElementById("display-mode").onchange = refresh;
+    adminLoginForm.addEventListener("submit", submitAdminLogin);
+    document.getElementById("admin-login").onclick = () => {
+      document.getElementById("admin-login-error").textContent = "";
+      if (adminAuthConfigured) adminLoginDialog.showModal();
+    };
+    document.getElementById("cancel-admin-login").onclick = () => adminLoginDialog.close();
+    document.getElementById("admin-logout").onclick = logoutAdmin;
     editSubjectSelect.onchange = () => {
       const record = OPTIONS.subject_records.find(
         item => item.subject === editSubjectSelect.value
@@ -1190,6 +1357,10 @@ async function init() {
     document.getElementById("cancel-subject").onclick = () => subjectDialog.close();
     document.getElementById("upload-subject").onclick = () => openSubjectDialog("create");
     document.getElementById("update-subject").onclick = () => {
+      if (!adminAuthenticated) {
+        if (adminAuthConfigured) adminLoginDialog.showModal();
+        return;
+      }
       if (!OPTIONS.subject_records.length) {
         err.textContent = "There are no editable subjects.";
         return;
@@ -1197,6 +1368,10 @@ async function init() {
       openSubjectDialog("update");
     };
     document.getElementById("delete-subject").onclick = () => {
+      if (!adminAuthenticated) {
+        if (adminAuthConfigured) adminLoginDialog.showModal();
+        return;
+      }
       if (!OPTIONS.subject_records.length) {
         err.textContent = "There are no editable subjects.";
         return;

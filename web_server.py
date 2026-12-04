@@ -20,21 +20,26 @@ Endpoints:
     PUT /api/subjects/<name>                 -> recalculate and update a subject
     DELETE /api/subjects/<name>              -> permanently remove a subject
 
-Subject-management requests are served on localhost only.
+Subject-management requests require an admin session.
 """
 
 import json
 import os
+import secrets
 import sys
 import tempfile
+import threading
+import time
 import traceback
 from email import policy
 from email.parser import BytesParser
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
 
 from config import load_config
 from backend import EEGBackend
+from auth import admin_credentials_configured, verify_admin_credentials
 from database import SubjectConflictError
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
@@ -42,15 +47,22 @@ WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 # One shared backend instance (loads the workbooks once at startup).
 BACKEND = EEGBackend(load_config())
 MAX_REQUEST_BYTES = 1_000_000_000
+SESSION_COOKIE = "eeg_admin_session"
+SESSION_MAX_AGE = 8 * 60 * 60
+SESSIONS = {}
+SESSIONS_LOCK = threading.Lock()
 
 
 class Handler(BaseHTTPRequestHandler):
 
-    def _send_json(self, payload, status=200):
+    def _send_json(self, payload, status=200, headers=None):
         body = json.dumps(payload).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -109,12 +121,101 @@ class Handler(BaseHTTPRequestHandler):
 
     def _check_mutation_origin(self):
         host_header = self.headers.get("Host", "").casefold()
-        host_name = host_header.rsplit(":", 1)[0].strip("[]")
-        if host_name not in ("localhost", "127.0.0.1", "::1"):
-            raise PermissionError("Subject management is limited to localhost.")
         origin = self.headers.get("Origin")
-        if origin and urlparse(origin).netloc.casefold() != host_header:
-            raise PermissionError("Cross-origin subject changes are not allowed.")
+        parsed_origin = urlparse(origin or "")
+        if (
+            not host_header
+            or parsed_origin.scheme.casefold() not in ("http", "https")
+            or parsed_origin.netloc.casefold() != host_header
+        ):
+            raise PermissionError("Subject changes require a same-origin request.")
+
+    def _session_token(self):
+        cookie = SimpleCookie()
+        try:
+            cookie.load(self.headers.get("Cookie", ""))
+        except CookieError:
+            return None
+        session_cookie = cookie.get(SESSION_COOKIE)
+        return session_cookie.value if session_cookie else None
+
+    def _has_admin_session(self):
+        token = self._session_token()
+        if token is None:
+            return False
+        now = time.time()
+        with SESSIONS_LOCK:
+            expires_at = SESSIONS.get(token)
+            if expires_at is None:
+                return False
+            if expires_at <= now:
+                del SESSIONS[token]
+                return False
+        return True
+
+    def _logout_admin(self):
+        token = self._session_token()
+        if token:
+            with SESSIONS_LOCK:
+                SESSIONS.pop(token, None)
+        cookie = f"{SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"
+        if urlparse(self.headers.get("Origin", "")).scheme.casefold() == "https":
+            cookie += "; Secure"
+        self._send_json(
+            {"authenticated": False},
+            headers={"Set-Cookie": cookie},
+        )
+
+    def _authorize_mutation(self):
+        self._check_mutation_origin()
+        if not admin_credentials_configured():
+            self._send_json(
+                {"error": "Admin authentication is not configured."},
+                status=503,
+            )
+            return False
+        if not self._has_admin_session():
+            self._send_json(
+                {"error": "Admin login is required for subject changes."},
+                status=401,
+            )
+            return False
+        return True
+
+    def _handle_admin_login(self):
+        self._check_mutation_origin()
+        if not admin_credentials_configured():
+            self._send_json(
+                {"error": "Set ADMIN_USERNAME and ADMIN_PASSWORD to enable admin access."},
+                status=503,
+            )
+            return
+        credentials = self._read_json()
+        if not isinstance(credentials, dict):
+            raise ValueError("Expected username and password.")
+        if not verify_admin_credentials(
+            credentials.get("username", ""),
+            credentials.get("password", ""),
+        ):
+            self._send_json({"error": "Invalid username or password."}, status=401)
+            return
+
+        token = secrets.token_urlsafe(32)
+        with SESSIONS_LOCK:
+            SESSIONS[token] = time.time() + SESSION_MAX_AGE
+        origin_is_secure = (
+            urlparse(self.headers.get("Origin", "")).scheme.casefold() == "https"
+        )
+        cookie = (
+            f"{SESSION_COOKIE}={token}; Path=/; Max-Age={SESSION_MAX_AGE}; "
+            "HttpOnly; SameSite=Strict"
+        )
+        if origin_is_secure:
+            cookie += "; Secure"
+        self._send_json(
+            {"authenticated": True},
+            headers={"Set-Cookie": cookie},
+        )
 
     def _send_api_error(self, exc):
         if isinstance(exc, SubjectConflictError):
@@ -155,6 +256,12 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/" or path == "/index.html":
                 self._send_file(os.path.join(WEB_DIR, "index.html"), "text/html")
+
+            elif path == "/api/auth/status":
+                self._send_json({
+                    "configured": admin_credentials_configured(),
+                    "authenticated": self._has_admin_session(),
+                })
 
             elif path == "/api/options":
                 self._send_json(BACKEND.options())
@@ -208,10 +315,26 @@ class Handler(BaseHTTPRequestHandler):
             self._send_api_error(exc)
 
     def do_POST(self):
+        path = urlparse(self.path).path
+        if path == "/api/auth/login":
+            try:
+                self._handle_admin_login()
+            except Exception as exc:
+                self._send_api_error(exc)
+            return
+        if path == "/api/auth/logout":
+            try:
+                self._check_mutation_origin()
+                self._logout_admin()
+            except Exception as exc:
+                self._send_api_error(exc)
+            return
+
         temporary_files = []
         try:
-            self._check_mutation_origin()
-            if urlparse(self.path).path != "/api/subjects":
+            if not self._authorize_mutation():
+                return
+            if path != "/api/subjects":
                 self.send_error(404, "Not found")
                 return
             fields, files = self._read_multipart()
@@ -246,7 +369,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_PUT(self):
         temporary_files = []
         try:
-            self._check_mutation_origin()
+            if not self._authorize_mutation():
+                return
             parsed = urlparse(self.path)
             parts = parsed.path.strip("/").split("/")
             if len(parts) != 3 or parts[:2] != ["api", "subjects"]:
@@ -281,7 +405,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         try:
-            self._check_mutation_origin()
+            if not self._authorize_mutation():
+                return
             parsed = urlparse(self.path)
             parts = parsed.path.strip("/").split("/")
             if len(parts) != 3 or parts[:2] != ["api", "subjects"]:
@@ -299,7 +424,8 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     port = int(os.environ.get("PORT", 8000))
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    host = "0.0.0.0" if "PORT" in os.environ else "127.0.0.1"
+    server = ThreadingHTTPServer((host, port), Handler)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
