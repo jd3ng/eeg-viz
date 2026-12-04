@@ -98,8 +98,11 @@ class SQLiteDataStoreTests(unittest.TestCase):
         self.config["paths"].update({
             "subject_info_file": info_path,
             "coherence_file": metrics_path,
+            "gcdai_file": os.path.join(self.data_directory, "gc_dai.xlsx"),
         })
-        store = SQLiteDataStore(self.config)
+        with self.assertLogs("database", level="WARNING") as captured:
+            store = SQLiteDataStore(self.config)
+        self.assertTrue(any("GC-DAI" in message for message in captured.output))
         self.assertEqual(
             store.get_values("Legacy-1", "Coherence", "Alpha"),
             {"F3-F4": 0.4},

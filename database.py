@@ -1,5 +1,6 @@
 """SQLite persistence and one-time import of the legacy Excel dataset."""
 
+import logging
 import math
 import os
 import re
@@ -12,6 +13,7 @@ import pandas as pd
 
 DIAGNOSES = ("ASD", "SA", "Ep", "TD")
 AVERAGE_PREFIX = "Average: "
+LOGGER = logging.getLogger(__name__)
 
 
 class SubjectConflictError(ValueError):
@@ -144,13 +146,24 @@ class SQLiteDataStore:
             if imported:
                 return
             missing = [
-                path for path in self.legacy_paths.values()
+                (metric, path)
+                for metric, path in self.legacy_paths.items()
                 if path and not os.path.exists(path)
             ]
-            if missing:
+            required_missing = [
+                (metric, path) for metric, path in missing
+                if metric != "GC-DAI"
+            ]
+            if required_missing:
                 raise FileNotFoundError(
                     "Cannot initialize SQLite because configured legacy data files are missing: "
-                    + ", ".join(missing)
+                    + ", ".join(path for _, path in required_missing)
+                )
+            for metric, path in missing:
+                LOGGER.warning(
+                    "Skipping missing optional %s legacy data file: %s",
+                    metric,
+                    path,
                 )
 
             info_rows = {}
