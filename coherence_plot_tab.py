@@ -94,7 +94,9 @@ class CoherencePlotTab(QWidget):
         control = self.control_dropdown.currentText()
         band = self.band_dropdown.currentText()
 
-        data = self.backend.coherence_line_plot(pre, post, band, control)
+        data = self.backend.coherence_line_plot(
+            pre, post, "Coherence", band, control
+        )
         series = data["series"]
         groups = data["groups"]
 
@@ -157,3 +159,23 @@ class CoherencePlotTab(QWidget):
         )
 
         self.canvas.draw_idle()
+
+    def refresh_subjects(self):
+        subjects = self.backend.subjects()
+        self.plot_cfg = self.backend.coherence_plot_config()
+        selections = (
+            (self.pre_dropdown, "pre_subject"),
+            (self.post_dropdown, "post_subject"),
+            (self.control_dropdown, "control_subject"),
+        )
+        defaults = self.plot_cfg.get("defaults", {})
+        for dropdown, key in selections:
+            current = dropdown.currentText()
+            dropdown.blockSignals(True)
+            dropdown.clear()
+            dropdown.addItems(subjects)
+            preferred = current if current in subjects else defaults.get(key)
+            if preferred in subjects:
+                dropdown.setCurrentText(preferred)
+            dropdown.blockSignals(False)
+        self.redraw()

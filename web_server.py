@@ -16,21 +16,32 @@ Endpoints:
     GET /api/connectivity?subject=&metric=&band=
     GET /api/compare?a=&b=&metric=&band=     -> two-patient side-by-side payload
     GET /api/coherence_line?pre=&post=&band=&control=
+    POST /api/subjects                       -> upload EDFs and create/replace a subject
+    PUT /api/subjects/<name>                 -> recalculate and update a subject
+    DELETE /api/subjects/<name>              -> permanently remove a subject
+
+Subject-management requests are served on localhost only.
 """
 
 import json
 import os
 import sys
+import tempfile
+import traceback
+from email import policy
+from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, unquote
 
 from config import load_config
 from backend import EEGBackend
+from database import SubjectConflictError
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 
 # One shared backend instance (loads the workbooks once at startup).
 BACKEND = EEGBackend(load_config())
+MAX_REQUEST_BYTES = 1_000_000_000
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -40,9 +51,84 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(body)
+
+    def _read_json(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        if length > MAX_REQUEST_BYTES:
+            raise ValueError("Request exceeds the upload size limit.")
+        return json.loads(self.rfile.read(length).decode("utf-8"))
+
+    def _read_multipart(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        if length <= 0 or length > MAX_REQUEST_BYTES:
+            raise ValueError("Missing or oversized upload request.")
+        content_type = self.headers.get("Content-Type", "")
+        headers = (
+            f"Content-Type: {content_type}\r\n"
+            "MIME-Version: 1.0\r\n\r\n"
+        ).encode("ascii")
+        message = BytesParser(policy=policy.default).parsebytes(
+            headers + self.rfile.read(length)
+        )
+        if not message.is_multipart():
+            raise ValueError("Expected multipart form data.")
+
+        fields = {}
+        files = []
+        try:
+            for part in message.iter_parts():
+                disposition = part.get_content_disposition()
+                name = part.get_param("name", header="content-disposition")
+                if disposition != "form-data" or not name:
+                    continue
+                payload = part.get_payload(decode=True) or b""
+                filename = part.get_filename()
+                if filename:
+                    if os.path.splitext(filename)[1].casefold() != ".edf":
+                        raise ValueError(f"{filename} is not an EDF file.")
+                    handle = tempfile.NamedTemporaryFile(delete=False, suffix=".edf")
+                    try:
+                        handle.write(payload)
+                    finally:
+                        handle.close()
+                    files.append((handle.name, os.path.basename(filename)))
+                else:
+                    fields.setdefault(name, []).append(
+                        payload.decode(part.get_content_charset() or "utf-8").strip()
+                    )
+        except Exception:
+            for path, _ in files:
+                try:
+                    os.remove(path)
+                except FileNotFoundError:
+                    pass
+            raise
+        return fields, files
+
+    def _check_mutation_origin(self):
+        host_header = self.headers.get("Host", "").casefold()
+        host_name = host_header.rsplit(":", 1)[0].strip("[]")
+        if host_name not in ("localhost", "127.0.0.1", "::1"):
+            raise PermissionError("Subject management is limited to localhost.")
+        origin = self.headers.get("Origin")
+        if origin and urlparse(origin).netloc.casefold() != host_header:
+            raise PermissionError("Cross-origin subject changes are not allowed.")
+
+    def _send_api_error(self, exc):
+        if isinstance(exc, SubjectConflictError):
+            status = 409
+        elif isinstance(exc, PermissionError):
+            status = 403
+        elif isinstance(exc, KeyError):
+            status = 404
+        elif isinstance(exc, (ValueError, json.JSONDecodeError)):
+            status = 400
+        else:
+            status = 500
+            traceback.print_exc()
+        self._send_json({"error": str(exc)}, status=status)
 
     def _send_file(self, path, content_type):
         try:
@@ -118,13 +204,93 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.send_error(404, "Not found")
 
-        except Exception:
-            import traceback
-            traceback.print_exc()
-            raise
+        except Exception as exc:
+            self._send_api_error(exc)
 
-        # except Exception as exc:  # surface backend errors as JSON
-        #      self._send_json({"error": str(exc)}, status=500)
+    def do_POST(self):
+        temporary_files = []
+        try:
+            self._check_mutation_origin()
+            if urlparse(self.path).path != "/api/subjects":
+                self.send_error(404, "Not found")
+                return
+            fields, files = self._read_multipart()
+            temporary_files = [path for path, _ in files]
+            diagnoses = fields.get("dx", [])
+            info = {
+                "subject": fields.get("subject", [""])[0],
+                "dx": diagnoses,
+                "other_dx": fields.get("other_dx", [""])[0],
+                "age": fields.get("age", [""])[0],
+                "gender": fields.get("gender", [""])[0],
+                "meds": fields.get("meds", [""])[0],
+            }
+            if not files:
+                raise ValueError("Upload at least one EDF recording.")
+            result = BACKEND.create_subject(
+                info,
+                [path for path, _ in files],
+                [name for _, name in files],
+                replace=fields.get("replace", ["false"])[0].casefold() == "true",
+            )
+            self._send_json(result)
+        except Exception as exc:
+            self._send_api_error(exc)
+        finally:
+            for path in temporary_files:
+                try:
+                    os.remove(path)
+                except FileNotFoundError:
+                    pass
+
+    def do_PUT(self):
+        temporary_files = []
+        try:
+            self._check_mutation_origin()
+            parsed = urlparse(self.path)
+            parts = parsed.path.strip("/").split("/")
+            if len(parts) != 3 or parts[:2] != ["api", "subjects"]:
+                self.send_error(404, "Not found")
+                return
+            old_name = unquote(parts[2])
+            fields, files = self._read_multipart()
+            temporary_files = [path for path, _ in files]
+            info = {
+                "subject": fields.get("subject", [""])[0],
+                "dx": fields.get("dx", []),
+                "other_dx": fields.get("other_dx", [""])[0],
+                "age": fields.get("age", [""])[0],
+                "gender": fields.get("gender", [""])[0],
+                "meds": fields.get("meds", [""])[0],
+            }
+            result = BACKEND.update_subject(
+                old_name,
+                info,
+                [path for path, _ in files] if files else None,
+                [name for _, name in files] if files else None,
+            )
+            self._send_json(result)
+        except Exception as exc:
+            self._send_api_error(exc)
+        finally:
+            for path in temporary_files:
+                try:
+                    os.remove(path)
+                except FileNotFoundError:
+                    pass
+
+    def do_DELETE(self):
+        try:
+            self._check_mutation_origin()
+            parsed = urlparse(self.path)
+            parts = parsed.path.strip("/").split("/")
+            if len(parts) != 3 or parts[:2] != ["api", "subjects"]:
+                self.send_error(404, "Not found")
+                return
+            result = BACKEND.delete_subject(unquote(parts[2]))
+            self._send_json(result)
+        except Exception as exc:
+            self._send_api_error(exc)
 
     def log_message(self, fmt, *args):
         # Quieter logging: one concise line per request.
@@ -133,7 +299,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     port = int(os.environ.get("PORT", 8000))
-    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

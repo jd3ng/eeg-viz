@@ -25,7 +25,7 @@ def load_config(path=None):
 
     Path resolution:
       - paths.data_dir is resolved relative to the project directory.
-      - raw_eeg_dir / coherence_file / dai_file are resolved relative
+      - Database, upload, and legacy workbook paths are resolved relative
         to data_dir.
     """
     path = path or DEFAULT_CONFIG_PATH
@@ -38,7 +38,17 @@ def load_config(path=None):
     data_dir = _resolve(PROJECT_DIR, paths.get("data_dir", "."))
     paths["data_dir"] = data_dir
 
-    for key in ("raw_eeg_dir", "coherence_file", "plv_file", "dai_file"):
+    for key in (
+        "raw_eeg_dir",
+        "upload_dir",
+        "database_file",
+        "coherence_file",
+        "plv_file",
+        "dai_file",
+        "gcdai_file",
+        "aperiodic_file",
+        "subject_info_file",
+    ):
         if key in paths and paths[key] is not None:
             paths[key] = _resolve(data_dir, paths[key])
 

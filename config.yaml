@@ -12,17 +12,20 @@ paths:
   # ./data subfolder of the project (where config.yaml lives). May be absolute.
   data_dir: "data"
 
-  # Directory holding raw EEG recordings (e.g. .edf / .bdf / .set).
-  # Reserved for raw-signal loading; not required for the current
-  # coherence / DAI connectivity view.
+  # Legacy raw EEG path; new uploads are stored in upload_dir.
   raw_eeg_dir: "raw"
+  # EDF recordings retained so subject metrics can be recalculated on edits.
+  upload_dir: "raw_uploads"
+  # The relational database is initialized from the Excel files below once.
+  database_file: "eeg.sqlite3"
 
   subject_info_file: "patientinfo.xlsx"
 
-  # Connectivity workbooks used by the visualization. Each is an
-  # Excel file with one sheet per frequency band (alpha, beta, ...).
+  # Legacy workbooks imported into SQLite on first run. New changes are
+  # written only to the database; the source workbooks remain untouched.
   coherence_file: "coherence.xlsx"
   dai_file: "dai.xlsx"
+  gcdai_file: "gc_dai.xlsx"
   plv_file: "plv.xlsx"
   aperiodic_file: "aperiodic.xlsx"
 
@@ -42,7 +45,7 @@ window:
 
 # Dropdown choices. "default" is the item selected on startup.
 metrics:
-  options: ["Coherence", "PLV", "DAI", "Aperiodic"]
+  options: ["Coherence", "PLV", "DAI", "GC-DAI", "Aperiodic"]
   default: "Coherence"
   nodal: ["Aperiodic"]
 

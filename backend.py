@@ -18,6 +18,11 @@ Typical usage from a web handler:
 
 from data_manager import DataManager
 from colors import value_to_hex, difference_to_hex
+from database import DIAGNOSES, SubjectConflictError
+from edf_processor import compute_subject_metrics
+import os
+import shutil
+import uuid
 
 
 class EEGBackend:
@@ -37,7 +42,7 @@ class EEGBackend:
         return self.data.get_subjects()
 
     def metrics(self):
-        return self.config.get("metrics", {}).get("options", ["Coherence", "PLV", "DAI", "Aperiodic"])
+        return self.config.get("metrics", {}).get("options", ["Coherence", "PLV", "DAI", "GC-DAI", "Aperiodic"])
 
     def bands(self):
         return self.config.get("bands", {}).get(
@@ -54,11 +59,156 @@ class EEGBackend:
         """Everything a front-end needs to build its selectors at once."""
         return {
             "subjects": self.subjects(),
+            "subject_records": self.data.get_subject_records(),
+            "diagnoses": ["ASD", "SA", "Ep", "TD"],
             "metrics": self.metrics(),
             "bands": self.bands(),
+            "bands_by_metric": {
+                "GC-DAI": ["Broadband"] + self.bands(),
+                "Aperiodic": ["Broadband"],
+            },
             "defaults": self.defaults(),
             "coherence_plot": self.coherence_plot_config()
         }
+
+    def _recordings_directory(self):
+        paths = self.config.get("paths", {})
+        data_dir = paths.get("data_dir", ".")
+        directory = paths.get("upload_dir", os.path.join(data_dir, "raw_uploads"))
+        os.makedirs(directory, exist_ok=True)
+        return directory
+
+    @staticmethod
+    def _validate_subject_info(info):
+        name = str(info.get("subject", "")).strip()
+        if not name:
+            raise ValueError("Subject name is required.")
+        if len(name) > 120 or any(character in name for character in ("/", "\\", "\0")):
+            raise ValueError("Subject name must be at most 120 characters and cannot contain path separators.")
+        if name.casefold().startswith("average:") or name.casefold() == "control_avg":
+            raise ValueError("Average labels are reserved subject names.")
+        diagnoses = info.get("dx", [])
+        if not isinstance(diagnoses, (list, tuple, set)):
+            raise ValueError("Diagnosis must be a list of selections.")
+        invalid = [item for item in diagnoses if item not in DIAGNOSES]
+        if invalid:
+            raise ValueError("Unsupported diagnosis: " + ", ".join(invalid))
+        return name
+
+    def _copy_recordings(self, source_paths, display_names):
+        if not source_paths or len(source_paths) != len(display_names):
+            raise ValueError("Provide a filename for each EDF recording.")
+        directory = os.path.join(self._recordings_directory(), uuid.uuid4().hex)
+        os.makedirs(directory)
+        stored = []
+        try:
+            for index, (source, display_name) in enumerate(
+                zip(source_paths, display_names), start=1
+            ):
+                if os.path.splitext(display_name)[1].casefold() != ".edf":
+                    raise ValueError(f"{display_name} is not an EDF file.")
+                destination = os.path.join(directory, f"{index:03d}_{uuid.uuid4().hex}.edf")
+                shutil.copyfile(source, destination)
+                stored.append((destination, display_name))
+            return stored
+        except Exception:
+            shutil.rmtree(directory)
+            raise
+
+    @staticmethod
+    def _remove_recordings(paths, storage_directory=None):
+        storage_directory = os.path.realpath(storage_directory) if storage_directory else None
+        for path in paths:
+            resolved = os.path.realpath(path)
+            if storage_directory:
+                try:
+                    if os.path.commonpath((storage_directory, resolved)) != storage_directory:
+                        raise ValueError("Refusing to remove a recording outside the upload directory.")
+                except ValueError:
+                    raise
+            try:
+                os.remove(resolved)
+            except FileNotFoundError:
+                continue
+            parent = os.path.dirname(resolved)
+            try:
+                os.rmdir(parent)
+            except OSError:
+                pass
+
+    def create_subject(self, info, edf_paths, display_names, replace=False):
+        name = self._validate_subject_info(info)
+        editable_names = {
+            record["subject"].casefold()
+            for record in self.data.get_subject_records()
+        }
+        subject_names = {item.casefold() for item in self.subjects()}
+        if name.casefold() in subject_names and name.casefold() not in editable_names:
+            raise ValueError("Diagnosis averages and imported aggregate rows are reserved names.")
+        if name.casefold() in editable_names and not replace:
+            raise SubjectConflictError(name)
+        metrics = compute_subject_metrics(edf_paths)
+        recordings = self._copy_recordings(edf_paths, display_names)
+        try:
+            old_paths = self.data.store.save_subject(
+                name if replace else None,
+                info,
+                metrics,
+                recordings,
+                replace=replace,
+            )
+        except Exception:
+            self._remove_recordings(
+                [path for path, _ in recordings], self._recordings_directory()
+            )
+            raise
+        self._remove_recordings(old_paths, self._recordings_directory())
+        return self.options()
+
+    def update_subject(self, old_name, info, edf_paths=None, display_names=None):
+        editable_names = {
+            record["subject"].casefold()
+            for record in self.data.get_subject_records()
+        }
+        if old_name.casefold() not in editable_names:
+            raise KeyError("Subject not found.")
+        name = self._validate_subject_info(info)
+        if name.casefold() != old_name.casefold():
+            all_names = {item.casefold() for item in self.subjects()}
+            if name.casefold() in all_names:
+                raise SubjectConflictError(name)
+        stored_recordings = self.data.get_recordings(old_name)
+        sources = list(edf_paths or [path for path, _ in stored_recordings])
+        names = list(display_names or [name for _, name in stored_recordings])
+        if not sources:
+            raise ValueError(
+                "No EDF recordings are stored for this subject; upload at least one EDF to recalculate metrics."
+            )
+        if len(sources) != len(names):
+            raise ValueError("Each uploaded EDF must have a filename.")
+        metrics = compute_subject_metrics(sources)
+        if edf_paths:
+            recordings = self._copy_recordings(sources, names)
+        else:
+            recordings = stored_recordings
+        try:
+            old_paths = self.data.store.save_subject(
+                old_name, info, metrics, recordings, replace=True
+            )
+        except Exception:
+            if edf_paths:
+                self._remove_recordings(
+                    [path for path, _ in recordings], self._recordings_directory()
+                )
+            raise
+        if edf_paths:
+            self._remove_recordings(old_paths, self._recordings_directory())
+        return self.options()
+
+    def delete_subject(self, name):
+        paths = self.data.store.delete_subject(name)
+        self._remove_recordings(paths, self._recordings_directory())
+        return self.options()
 
     # ------------------------------------------------------------------
     # Head geometry / layout (static; depends only on config)
@@ -249,9 +399,15 @@ class EEGBackend:
     def coherence_plot_config(self):
         """Static config a front-end needs to build the line-plot controls."""
         cfg = self.config.get("coherence_plot", {})
+        defaults = dict(cfg.get("defaults", {}))
+        if (
+            defaults.get("control_subject") == "Average: Typically Developing"
+            and "Average: TD" in self.subjects()
+        ):
+            defaults["control_subject"] = "Average: TD"
         return {
             "title": cfg.get("title", "Coherence Plots"),
-            "defaults": cfg.get("defaults", {}),
+            "defaults": defaults,
             "series": cfg.get("series", {}),
             "groups": [g["name"] for g in cfg.get("groups", [])],
         }

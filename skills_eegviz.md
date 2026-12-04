@@ -4,7 +4,7 @@ For EEG visualization project, set the working directory to ~/Library/CloudStora
 
 1. Run python codes under a proper virtual environment. (e.g., pyllm)
 2. Install necessary packages:
-pip install pyyaml pandas openpyxl
+pip install -r requirements.txt
 
 3. Enter working directory for codes: eeg_viz, 
 python main.py  # desktop GUI — two patients side by side
@@ -15,12 +15,12 @@ python web_server.py # web GUI  — open http://127.0.0.1:8000
 config.yaml ─► config.py
                    │
         ┌──────────┴───────────┐
-   data_manager.py          colors.py        ← core (no UI, no web)
-        │   (pandas)        (pure RGB/hex)
-        ├──────────┬───────────┤
-   ElectrodeMap   backend.py (EEGBackend)     ← backend.py = Qt-free, JSON-only
-   gui.py         │
-   (PyQt desktop) web_server.py ─► web/index.html   ← browser front-end
+ database.py                 edf_processor.py
+ (SQLite + one-time      (EDF feature extraction)
+  Excel import)                  │
+        ├────────────── backend.py (EEGBackend)
+        │                    ├───────────────┐
+   gui.py (PyQt)       web_server.py ─► web/index.html
    
 
 ## Task Instructions

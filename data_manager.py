@@ -1,192 +1,63 @@
-import pandas as pd
-import os
+"""Compatibility data-access layer backed by SQLite."""
+
+import math
+
+from database import SQLiteDataStore
+
 
 class DataManager:
 
     def __init__(self, config):
-
-        paths = config["paths"]
         data_cfg = config.get("data", {})
-
         self.meta_columns = data_cfg.get("meta_columns", ["subject", "group"])
         self.pair_separator = data_cfg.get("pair_separator", "-")
-
-        base = paths.get("data_dir", "")
-        
-        self.info_book = pd.read_excel(
-            os.path.join(base, paths["subject_info_file"]),
-        )
-
-        self.coherence_book = pd.read_excel(
-            os.path.join(base, paths["coherence_file"]),
-            sheet_name=None
-        )
-
-        self.plv_book = pd.read_excel(
-            os.path.join(base, paths["plv_file"]),
-            sheet_name=None
-        )
-
-        self.dai_book = pd.read_excel(
-            os.path.join(base, paths["dai_file"]),
-            sheet_name=None
-        )
-
-        self.aperiodic_book = pd.read_excel(
-            os.path.join(base, paths["aperiodic_file"]),
-            sheet_name=None
-        )
+        self.store = SQLiteDataStore(config)
 
     def get_subjects(self):
+        return self.store.get_subjects()
 
-        alpha_sheet = self.coherence_book["gamma"]
+    def get_subject_records(self):
+        return self.store.get_subject_records()
 
-        subjects = (
-            alpha_sheet["subject"]
-            .dropna()
-            .astype(str)
-            .tolist()
-        )
+    def get_recordings(self, subject):
+        return self.store.get_recordings(subject)
 
-        print(subjects)
-
-        return subjects
+    def get_subject_info(self, subject):
+        return self.store.get_subject_info(subject)
 
     def get_connections(self, subject, metric, band):
-
-        if metric == "Coherence":
-            sheet = self.coherence_book[band.lower()]
-        elif metric == "PLV":
-            sheet = self.plv_book[band.lower()]
-        elif metric == "DAI":
-            sheet = self.dai_book[band.lower()]
-        elif metric == "Aperiodic":
-            sheet = self.aperiodic_book[band.lower()]
-
-        # remove empty subject rows
-        sheet = sheet.dropna(subset=["subject"])
-        row = sheet[sheet["subject"].astype(str) == str(subject)]
-
-        if row.empty:
+        if metric == "Aperiodic":
             return {}
-
-        row = row.iloc[0]
-
+        selected_band = band.title() if band else "Broadband"
+        values = self.store.get_values(subject, metric, selected_band)
         connections = {}
-
-        for col in sheet.columns:
-            if col in self.meta_columns:
+        for pair, value in values.items():
+            parts = pair.split(self.pair_separator)
+            if len(parts) != 2:
                 continue
-
-            value = row[col]
-
-            if pd.isna(value):
-                continue
-
-            ch1, ch2 = col.split(self.pair_separator)
-
-            connections[(ch1, ch2)] = float(value)
-
+            connections[(parts[0], parts[1])] = value
         return connections
-    
+
     def get_electrode_values(self, subject, metric):
-            """
-            Get single-electrode metric values (e.g. Aperiodic exponent).
-
-            Returns:
-                {
-                    "C3": 1.52,
-                    "F3": 1.84,
-                    ...
-                }
-            """
-
-            if metric == "Aperiodic":
-                sheet = self.aperiodic_book[
-                    list(self.aperiodic_book.keys())[0]
-                ]
-            else:
-                return {}
-
-            row = sheet[sheet["subject"] == subject]
-
-            if row.empty:
-                return {}
-
-            row = row.iloc[0]
-
-            values = {}
-
-            for col in sheet.columns:
-
-                # Skip metadata columns
-                if col in self.meta_columns:
-                    continue
-
-                value = row[col]
-
-                if pd.isna(value):
-                    continue
-
-                values[col] = float(value)
-
-            return values
-
+        if metric != "Aperiodic":
+            return {}
+        return self.store.get_values(subject, metric, "Broadband")
 
     def get_metric_series(self, subject, metric, band, pairs):
-        """
-        Return metric values for `subject`/`band` aligned to `pairs`.
-        """
         connections = self.get_connections(subject, metric, band)
-
         values = []
-
         for pair in pairs:
-            a, b = pair.split(self.pair_separator)
-
-            values.append(
-                connections.get((a, b),
-                    connections.get((b, a)))
-            )
-
+            parts = pair.split(self.pair_separator)
+            if len(parts) != 2:
+                values.append(None)
+                continue
+            a, b = parts
+            values.append(connections.get((a, b), connections.get((b, a))))
         return values
-    
+
     def get_electrode_series(self, subject, electrodes):
-        df = self.aperiodic_book["alpha"]
-
-        row = df[df["subject"] == subject]
-
-        if row.empty:
-            return [None for _ in electrodes]
-
-        row = row.iloc[0]
-
-        values = []
-
-        for e in electrodes:
-            values.append(
-                row.get(e, None)
-            )
-
-        return values
-    
-    def get_subject_info(self, subject):
-        info_sheet = self.info_book
-
-        row = info_sheet[info_sheet["Subject"] == subject]
-
-        if row.empty:
-            return {}
-
-        row = row.iloc[0]
-
-        info = {}
-
-        for col in info_sheet.columns:
-            value = row[col]
-
-            # skip empty cells
-            if pd.notna(value) and str(value).strip() != "":
-                info[col] = value
-
-        return info
+        values = self.get_electrode_values(subject, "Aperiodic")
+        return [
+            float(values[e]) if e in values and math.isfinite(values[e]) else None
+            for e in electrodes
+        ]
