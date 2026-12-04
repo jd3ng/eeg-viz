@@ -136,7 +136,10 @@ class EEGBackend:
             except OSError:
                 pass
 
-    def create_subject(self, info, edf_paths, display_names, replace=False):
+    def create_subject(
+        self, info, edf_paths, display_names, replace=False,
+        progress_callback=None
+    ):
         name = self._validate_subject_info(info)
         editable_names = {
             record["subject"].casefold()
@@ -147,9 +150,13 @@ class EEGBackend:
             raise ValueError("Diagnosis averages and imported aggregate rows are reserved names.")
         if name.casefold() in editable_names and not replace:
             raise SubjectConflictError(name)
-        metrics = compute_subject_metrics(edf_paths)
+        metrics = compute_subject_metrics(edf_paths, progress_callback)
+        if progress_callback is not None:
+            progress_callback("Copying uploaded EDF files")
         recordings = self._copy_recordings(edf_paths, display_names)
         try:
+            if progress_callback is not None:
+                progress_callback("Saving subject data and updating diagnosis averages")
             old_paths = self.data.store.save_subject(
                 name if replace else None,
                 info,
@@ -163,9 +170,14 @@ class EEGBackend:
             )
             raise
         self._remove_recordings(old_paths, self._recordings_directory())
+        if progress_callback is not None:
+            progress_callback("Refreshing dataset")
         return self.options()
 
-    def update_subject(self, old_name, info, edf_paths=None, display_names=None):
+    def update_subject(
+        self, old_name, info, edf_paths=None, display_names=None,
+        progress_callback=None
+    ):
         editable_names = {
             record["subject"].casefold()
             for record in self.data.get_subject_records()
@@ -180,18 +192,21 @@ class EEGBackend:
         stored_recordings = self.data.get_recordings(old_name)
         sources = list(edf_paths or [path for path, _ in stored_recordings])
         names = list(display_names or [name for _, name in stored_recordings])
-        if not sources:
-            raise ValueError(
-                "No EDF recordings are stored for this subject; upload at least one EDF to recalculate metrics."
-            )
         if len(sources) != len(names):
             raise ValueError("Each uploaded EDF must have a filename.")
-        metrics = compute_subject_metrics(sources)
         if edf_paths:
+            metrics = compute_subject_metrics(sources, progress_callback)
+            if progress_callback is not None:
+                progress_callback("Copying uploaded EDF files")
             recordings = self._copy_recordings(sources, names)
         else:
+            metrics = None
             recordings = stored_recordings
         try:
+            if progress_callback is not None:
+                progress_callback(
+                    "Saving subject information and updating diagnosis averages"
+                )
             old_paths = self.data.store.save_subject(
                 old_name, info, metrics, recordings, replace=True
             )
@@ -203,6 +218,8 @@ class EEGBackend:
             raise
         if edf_paths:
             self._remove_recordings(old_paths, self._recordings_directory())
+        if progress_callback is not None:
+            progress_callback("Refreshing dataset")
         return self.options()
 
     def delete_subject(self, name):
@@ -400,11 +417,13 @@ class EEGBackend:
         """Static config a front-end needs to build the line-plot controls."""
         cfg = self.config.get("coherence_plot", {})
         defaults = dict(cfg.get("defaults", {}))
-        if (
-            defaults.get("control_subject") == "Average: Typically Developing"
-            and "Average: TD" in self.subjects()
-        ):
-            defaults["control_subject"] = "Average: TD"
+        control_subject = str(defaults.get("control_subject", "")).casefold()
+        if control_subject in {
+            "average: typically developing",
+            "average: td",
+            "control_avg",
+        }:
+            defaults["control_subject"] = "Average: Typically Developing (TD)"
         return {
             "title": cfg.get("title", "Coherence Plots"),
             "defaults": defaults,
@@ -427,7 +446,10 @@ class EEGBackend:
         """
         cfg = self.config.get("coherence_plot", {})
         defaults = cfg.get("defaults", {})
-        control = control or defaults.get("control_subject", "CONTROL_AVG")
+        control = control or defaults.get(
+            "control_subject",
+            "Average: Typically Developing (TD)",
+        )
 
         groups = []
         for group in cfg.get("groups", []):

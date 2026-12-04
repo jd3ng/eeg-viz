@@ -1,10 +1,13 @@
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import pandas as pd
 
-from database import SQLiteDataStore, SubjectConflictError
+from backend import EEGBackend
+from database import AVERAGE_LABELS, SQLiteDataStore, SubjectConflictError
+from data_manager import DataManager
 
 
 class SQLiteDataStoreTests(unittest.TestCase):
@@ -39,7 +42,7 @@ class SQLiteDataStoreTests(unittest.TestCase):
             {"F3-F4": 0.6},
         )
         self.assertEqual(
-            store.get_values("Average: Ep", "GC-DAI", "Broadband"),
+            store.get_values("Average: Seizure (Ep)", "GC-DAI", "Broadband"),
             {"F3-F4": 0.25},
         )
 
@@ -55,12 +58,82 @@ class SQLiteDataStoreTests(unittest.TestCase):
             {},
         )
         self.assertEqual(
-            store.get_values("Average: TD", "Coherence", "Alpha"),
+            store.get_values(
+                "Average: Typically Developing (TD)", "Coherence", "Alpha"
+            ),
             {"F3-F4": 0.6},
         )
 
         store.delete_subject("case-1")
-        self.assertNotIn("Average: TD", store.get_subjects())
+        self.assertIn("Average: Typically Developing (TD)", store.get_subjects())
+        self.assertEqual(
+            store.get_values(
+                "Average: Typically Developing (TD)", "Coherence", "Alpha"
+            ),
+            {},
+        )
+
+    def test_only_standard_average_groups_are_listed_and_computed(self):
+        store = SQLiteDataStore(self.config)
+        subjects = [
+            ("Apraxia", ["SA"], 0.125),
+            ("Seizure", ["Ep"], 0.375),
+            ("Autism", ["ASD"], 0.625),
+            ("Typically-Developing", ["TD"], 0.875),
+            ("Unclassified", [], 1.125),
+            ("Mixed", ["SA", "Ep"], 1.375),
+        ]
+        for name, diagnoses, value in subjects:
+            store.save_subject(
+                None,
+                {"subject": name, "dx": diagnoses},
+                {"Coherence": {"Alpha": {"F3-F4": value}}},
+                [],
+            )
+
+        averages = {
+            name for name in store.get_subjects()
+            if name.casefold().startswith("average:")
+        }
+        self.assertEqual(averages, set(AVERAGE_LABELS))
+        self.assertNotIn("CONTROL_AVG", store.get_subjects())
+        self.assertEqual(
+            store.get_values("Average: Apraxia (SA)", "Coherence", "Alpha"),
+            {"F3-F4": 0.75},
+        )
+        self.assertEqual(
+            store.get_values("Average: Non-Apraxia", "Coherence", "Alpha"),
+            {"F3-F4": 0.75},
+        )
+        self.assertEqual(
+            store.get_values("Average: Seizure (Ep)", "Coherence", "Alpha"),
+            {"F3-F4": 0.875},
+        )
+        self.assertEqual(
+            store.get_values("Average: Non-Seizure", "Coherence", "Alpha"),
+            {"F3-F4": 0.6875},
+        )
+        self.assertEqual(
+            store.get_values("Average: ASD", "Coherence", "Alpha"),
+            {"F3-F4": 0.625},
+        )
+        self.assertEqual(
+            store.get_values(
+                "Average: Typically Developing (TD)", "Coherence", "Alpha"
+            ),
+            {"F3-F4": 0.875},
+        )
+        for obsolete in (
+            "Average: SA",
+            "Average: Ep",
+            "Average: TD",
+            "Average: Typically Developing",
+            "CONTROL_AVG",
+        ):
+            self.assertEqual(
+                store.get_values(obsolete, "Coherence", "Alpha"),
+                {},
+            )
 
     def test_duplicate_subject_names_are_case_insensitive(self):
         store = SQLiteDataStore(self.config)
@@ -78,6 +151,40 @@ class SQLiteDataStoreTests(unittest.TestCase):
                 [],
             )
 
+    def test_info_only_update_preserves_metrics_without_recalculation(self):
+        store = SQLiteDataStore(self.config)
+        metrics = {"Coherence": {"Alpha": {"F3-F4": 0.6}}}
+        store.save_subject(
+            None,
+            {"subject": "Case-1", "dx": ["ASD"]},
+            metrics,
+            [],
+        )
+        backend = EEGBackend(self.config, data=DataManager(self.config))
+        backend.options = lambda: {}
+
+        with patch("backend.compute_subject_metrics") as calculate_metrics:
+            backend.update_subject(
+                "Case-1",
+                {"subject": "Case-1", "dx": ["TD"], "age": "12"},
+            )
+
+        calculate_metrics.assert_not_called()
+        self.assertEqual(
+            store.get_values("Case-1", "Coherence", "Alpha"),
+            {"F3-F4": 0.6},
+        )
+        self.assertEqual(
+            store.get_values("Average: ASD", "Coherence", "Alpha"),
+            {},
+        )
+        self.assertEqual(
+            store.get_values(
+                "Average: Typically Developing (TD)", "Coherence", "Alpha"
+            ),
+            {"F3-F4": 0.6},
+        )
+
     def test_import_migrates_metadata_and_metrics_without_exposing_aggregate_rows(self):
         info_path = os.path.join(self.data_directory, "patientinfo.xlsx")
         metrics_path = os.path.join(self.data_directory, "coherence.xlsx")
@@ -93,6 +200,7 @@ class SQLiteDataStoreTests(unittest.TestCase):
             pd.DataFrame([
                 {"subject": "Legacy-1", "group": "ASD", "F3-F4": 0.4},
                 {"subject": "Average: ASD", "group": "ASD", "F3-F4": 0.9},
+                {"subject": "CONTROL_AVG", "group": "Control", "F3-F4": 0.8},
             ]).to_excel(writer, sheet_name="alpha", index=False)
 
         self.config["paths"].update({
@@ -115,6 +223,14 @@ class SQLiteDataStoreTests(unittest.TestCase):
             store.get_values("Average: ASD", "Coherence", "Alpha"),
             {"F3-F4": 0.4},
         )
+        with store._connect() as connection:
+            legacy_averages = connection.execute(
+                """SELECT name FROM subjects
+                   WHERE is_average = 1 OR lower(trim(name)) = 'control_avg'
+                      OR lower(trim(name)) LIKE 'average:%'"""
+            ).fetchall()
+        self.assertEqual(legacy_averages, [])
+        self.assertNotIn("CONTROL_AVG", store.get_subjects())
 
 
 if __name__ == "__main__":

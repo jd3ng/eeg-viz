@@ -6,13 +6,13 @@ browser front-end in web/index.html — demonstrating that the same backend
 that powers the PyQt GUI can drive a web GUI.
 
 Run under the pyllm environment:
-
     python web_server.py            # serves on http://127.0.0.1:8000
     python web_server.py 8080       # custom port
 
 Endpoints:
     GET /api/options                         -> subjects, metrics, bands, defaults
     GET /api/layout                          -> head geometry + electrode positions
+    GET /api/progress/<id>                   -> current subject-operation status
     GET /api/connectivity?subject=&metric=&band=
     GET /api/compare?a=&b=&metric=&band=     -> two-patient side-by-side payload
     GET /api/coherence_line?pre=&post=&band=&control=
@@ -51,6 +51,57 @@ SESSION_COOKIE = "eeg_admin_session"
 SESSION_MAX_AGE = 8 * 60 * 60
 SESSIONS = {}
 SESSIONS_LOCK = threading.Lock()
+OPERATION_PROGRESS = {}
+OPERATION_PROGRESS_LOCK = threading.Lock()
+PROGRESS_RETENTION_SECONDS = 300
+
+
+def _set_operation_progress(operation_id, message, complete=False):
+    if not operation_id:
+        return
+    now = time.monotonic()
+    with OPERATION_PROGRESS_LOCK:
+        expired = [
+            key for key, state in OPERATION_PROGRESS.items()
+            if state["complete"] and now - state["updated"] > PROGRESS_RETENTION_SECONDS
+        ]
+        for key in expired:
+            del OPERATION_PROGRESS[key]
+        OPERATION_PROGRESS[operation_id] = {
+            "message": message,
+            "complete": complete,
+            "updated": now,
+        }
+
+
+def _finish_operation_progress(operation_id):
+    if not operation_id:
+        return
+    with OPERATION_PROGRESS_LOCK:
+        state = OPERATION_PROGRESS.get(operation_id)
+        if state is None:
+            OPERATION_PROGRESS[operation_id] = {
+                "message": "Operation finished",
+                "complete": True,
+                "updated": time.monotonic(),
+            }
+        else:
+            state["complete"] = True
+            state["updated"] = time.monotonic()
+
+
+def _get_operation_progress(operation_id):
+    with OPERATION_PROGRESS_LOCK:
+        state = OPERATION_PROGRESS.get(operation_id)
+        if state is None:
+            return {
+                "message": "Preparing the metric calculation",
+                "complete": False,
+            }
+        return {
+            "message": state["message"],
+            "complete": state["complete"],
+        }
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -152,6 +203,16 @@ class Handler(BaseHTTPRequestHandler):
                 del SESSIONS[token]
                 return False
         return True
+
+    def _operation_progress_id(self):
+        operation_id = self.headers.get("X-Progress-ID", "")
+        if (
+            not operation_id
+            or len(operation_id) > 64
+            or any(not (character.isalnum() or character == "-") for character in operation_id)
+        ):
+            return None
+        return operation_id
 
     def _logout_admin(self):
         token = self._session_token()
@@ -263,6 +324,16 @@ class Handler(BaseHTTPRequestHandler):
                     "authenticated": self._has_admin_session(),
                 })
 
+            elif path.startswith("/api/progress/"):
+                if not self._has_admin_session():
+                    self._send_json(
+                        {"error": "Admin login is required to view progress."},
+                        status=401,
+                    )
+                else:
+                    operation_id = path[len("/api/progress/"):]
+                    self._send_json(_get_operation_progress(operation_id))
+
             elif path == "/api/options":
                 self._send_json(BACKEND.options())
 
@@ -331,9 +402,11 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         temporary_files = []
+        operation_id = self._operation_progress_id()
         try:
             if not self._authorize_mutation():
                 return
+            _set_operation_progress(operation_id, "Receiving uploaded EDF files")
             if path != "/api/subjects":
                 self.send_error(404, "Not found")
                 return
@@ -355,6 +428,9 @@ class Handler(BaseHTTPRequestHandler):
                 [path for path, _ in files],
                 [name for _, name in files],
                 replace=fields.get("replace", ["false"])[0].casefold() == "true",
+                progress_callback=lambda message: _set_operation_progress(
+                    operation_id, message
+                ),
             )
             self._send_json(result)
         except Exception as exc:
@@ -365,12 +441,15 @@ class Handler(BaseHTTPRequestHandler):
                     os.remove(path)
                 except FileNotFoundError:
                     pass
+            _finish_operation_progress(operation_id)
 
     def do_PUT(self):
         temporary_files = []
+        operation_id = self._operation_progress_id()
         try:
             if not self._authorize_mutation():
                 return
+            _set_operation_progress(operation_id, "Receiving update data")
             parsed = urlparse(self.path)
             parts = parsed.path.strip("/").split("/")
             if len(parts) != 3 or parts[:2] != ["api", "subjects"]:
@@ -392,6 +471,9 @@ class Handler(BaseHTTPRequestHandler):
                 info,
                 [path for path, _ in files] if files else None,
                 [name for _, name in files] if files else None,
+                progress_callback=lambda message: _set_operation_progress(
+                    operation_id, message
+                ),
             )
             self._send_json(result)
         except Exception as exc:
@@ -402,6 +484,7 @@ class Handler(BaseHTTPRequestHandler):
                     os.remove(path)
                 except FileNotFoundError:
                     pass
+            _finish_operation_progress(operation_id)
 
     def do_DELETE(self):
         try:
@@ -418,6 +501,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send_api_error(exc)
 
     def log_message(self, fmt, *args):
+        if self.path.startswith("/api/progress/"):
+            return
         # Quieter logging: one concise line per request.
         sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
 

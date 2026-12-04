@@ -102,6 +102,15 @@
   .diagnosis-options label { display: flex; gap: 5px; align-items: center; }
   .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
   .dialog-error { color: #ff6b6b; }
+  .batch-upload-dialog { width: min(760px, calc(100vw - 48px)); }
+  .batch-subject-card {
+    margin: 14px 0;
+    padding: 12px;
+    border: 1px solid #555;
+    border-radius: 6px;
+  }
+  .batch-subject-card[data-saved="true"] { border-color: #5a9; }
+  .batch-card-status { color: #8fd8ad; }
   #admin-logout[hidden] { display: none; }
   .loading-card {
     display: grid;
@@ -112,12 +121,11 @@
     border-radius: 8px;
     background: #1c1c1c;
   }
-  .loading-progress {
-    width: min(320px, 70vw);
-    height: 12px;
-    accent-color: #7ab8ff;
+  .loading-message {
+    max-width: min(560px, 72vw);
+    text-align: center;
+    line-height: 1.4;
   }
-  .loading-progress-label { font-variant-numeric: tabular-nums; }
   .spinner {
     width: 36px;
     height: 36px;
@@ -179,6 +187,7 @@
     <span id="admin-status" role="status">Checking admin access...</span>
     <button id="admin-logout" type="button" hidden>Logout</button>
     <button id="upload-subject" type="button" disabled>Upload Subject</button>
+    <button id="batch-upload-subject" type="button" disabled>Batch Upload Subjects</button>
     <button id="update-subject" type="button" disabled>Update Subject Info</button>
     <button id="delete-subject" type="button" disabled>Delete Subject</button>
   </div>
@@ -309,6 +318,56 @@
   </form>
 </dialog>
 
+<dialog id="batch-upload-dialog" class="batch-upload-dialog">
+  <form id="batch-upload-form">
+    <h2>Batch Upload Subjects</h2>
+    <p>Each card represents one subject. Multiple EDF recordings on a card are averaged together.</p>
+    <div id="batch-subject-cards"></div>
+    <button id="add-batch-subject" type="button">Add Another Subject</button>
+    <div id="batch-upload-error" class="dialog-error" role="alert"></div>
+    <div class="dialog-actions">
+      <button type="submit" id="submit-batch-upload">Calculate and Upload Batch</button>
+      <button type="button" id="cancel-batch-upload">Cancel</button>
+    </div>
+  </form>
+</dialog>
+
+<template id="batch-subject-template">
+  <fieldset class="batch-subject-card">
+    <legend class="batch-subject-heading">
+      <span class="batch-subject-number"></span>
+      <span class="batch-card-status"></span>
+    </legend>
+    <div class="form-row">
+      <label>Subject</label>
+      <input class="batch-subject-name" required maxlength="120">
+    </div>
+    <fieldset class="form-row">
+      <legend>Dx</legend>
+      <div class="batch-diagnosis-options diagnosis-options"></div>
+      <label>Other symptoms</label>
+      <input class="batch-other-dx" placeholder="e.g. tics">
+    </fieldset>
+    <div class="form-row">
+      <label>Age</label>
+      <input class="batch-age" type="number" min="0" max="125" step="1">
+    </div>
+    <div class="form-row">
+      <label>Gender</label>
+      <input class="batch-gender">
+    </div>
+    <div class="form-row">
+      <label>Meds</label>
+      <textarea class="batch-meds" rows="2"></textarea>
+    </div>
+    <div class="form-row">
+      <label>EDF files (multiple allowed)</label>
+      <input class="batch-edf-files" type="file" accept=".edf" multiple required>
+    </div>
+    <button type="button" class="remove-batch-subject">Remove Subject</button>
+  </fieldset>
+</template>
+
 <dialog id="delete-dialog">
   <form id="delete-form">
     <h2>Delete Subject</h2>
@@ -328,10 +387,9 @@
 <dialog id="loading-dialog" class="loading-dialog" aria-label="Processing" aria-live="polite">
   <div class="loading-card">
     <div class="spinner" aria-hidden="true"></div>
-    <div id="loading-message">Calculating metrics and updating the database...</div>
-    <progress id="loading-progress" class="loading-progress" max="100" value="0"
-      aria-label="Estimated progress"></progress>
-    <div class="loading-progress-label">Estimated progress: <span id="loading-percent">0%</span></div>
+    <div id="loading-message" class="loading-message" role="status">
+      Preparing the metric calculation...
+    </div>
   </div>
 </dialog>
 
@@ -970,16 +1028,24 @@ const subjectForm = document.getElementById("subject-form");
 const editSubjectSelect = document.getElementById("edit-subject");
 const subjectNameInput = document.getElementById("subject-name");
 const edfFilesInput = document.getElementById("edf-files");
+const batchUploadDialog = document.getElementById("batch-upload-dialog");
+const batchUploadForm = document.getElementById("batch-upload-form");
+const batchSubjectCards = document.getElementById("batch-subject-cards");
 const deleteDialog = document.getElementById("delete-dialog");
 const adminLoginDialog = document.getElementById("admin-login-dialog");
 const adminLoginForm = document.getElementById("admin-login-form");
 let subjectDialogMode = "create";
-let loadingProgressTimer = null;
+let batchCardSequence = 0;
 let adminAuthenticated = false;
 let adminAuthConfigured = false;
 
 function updateAdminControls() {
-  for (const id of ["upload-subject", "update-subject", "delete-subject"]) {
+  for (const id of [
+    "upload-subject",
+    "batch-upload-subject",
+    "update-subject",
+    "delete-subject"
+  ]) {
     document.getElementById(id).disabled = !adminAuthenticated;
   }
   document.getElementById("admin-login").hidden = adminAuthenticated;
@@ -1137,40 +1203,119 @@ function openSubjectDialog(mode) {
   subjectDialog.showModal();
 }
 
+function updateBatchSubjectCards() {
+  const cards = [...batchSubjectCards.querySelectorAll(".batch-subject-card")];
+  cards.forEach((card, index) => {
+    card.querySelector(".batch-subject-number").textContent =
+      `Subject ${index + 1}`;
+    card.querySelector(".remove-batch-subject").disabled = cards.length === 1;
+  });
+}
+
+function addBatchSubjectCard() {
+  const template = document.getElementById("batch-subject-template");
+  const fragment = template.content.cloneNode(true);
+  const card = fragment.querySelector(".batch-subject-card");
+  const suffix = ++batchCardSequence;
+  for (const [selector, name] of [
+    [".batch-subject-name", "subject"],
+    [".batch-other-dx", "other-dx"],
+    [".batch-age", "age"],
+    [".batch-gender", "gender"],
+    [".batch-meds", "meds"],
+    [".batch-edf-files", "edf-files"]
+  ]) {
+    const input = card.querySelector(selector);
+    input.id = `batch-${name}-${suffix}`;
+    input.closest(".form-row").querySelector("label").htmlFor = input.id;
+  }
+  const diagnosisOptions = card.querySelector(".batch-diagnosis-options");
+  for (const diagnosis of OPTIONS.diagnoses) {
+    const label = document.createElement("label");
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.name = "dx";
+    checkbox.value = diagnosis;
+    label.append(checkbox, document.createTextNode(diagnosis));
+    diagnosisOptions.appendChild(label);
+  }
+  card.querySelector(".remove-batch-subject").addEventListener("click", () => {
+    card.remove();
+    updateBatchSubjectCards();
+  });
+  batchSubjectCards.appendChild(fragment);
+  updateBatchSubjectCards();
+}
+
+function openBatchUploadDialog() {
+  if (!adminAuthenticated) {
+    if (adminAuthConfigured) adminLoginDialog.showModal();
+    return;
+  }
+  batchUploadForm.reset();
+  document.getElementById("batch-upload-error").textContent = "";
+  batchSubjectCards.replaceChildren();
+  addBatchSubjectCard();
+  batchUploadDialog.showModal();
+}
+
 function setLoading(visible, message) {
   const dialog = document.getElementById("loading-dialog");
-  const progress = document.getElementById("loading-progress");
-  const percent = document.getElementById("loading-percent");
   if (message) document.getElementById("loading-message").textContent = message;
   if (visible) {
     if (!dialog.open) dialog.showModal();
-    progress.value = 0;
-    percent.textContent = "0%";
-    if (loadingProgressTimer !== null) clearInterval(loadingProgressTimer);
-    loadingProgressTimer = setInterval(() => {
-      if (progress.value >= 90) return;
-      progress.value = Math.min(90, progress.value + Math.max(1, (90 - progress.value) * 0.04));
-      percent.textContent = `${Math.floor(progress.value)}%`;
-    }, 300);
-  } else {
-    if (loadingProgressTimer !== null) {
-      clearInterval(loadingProgressTimer);
-      loadingProgressTimer = null;
-    }
-    if (dialog.open) dialog.close();
-    progress.value = 0;
-    percent.textContent = "0%";
   }
+  else if (dialog.open) dialog.close();
 }
 
-async function completeLoading() {
-  if (loadingProgressTimer !== null) {
-    clearInterval(loadingProgressTimer);
-    loadingProgressTimer = null;
+function startProgressUpdates(operationId, progressPrefix = "") {
+  let stopped = false;
+  const poll = async () => {
+    while (!stopped) {
+      try {
+        const response = await fetch(
+          `/api/progress/${encodeURIComponent(operationId)}`,
+          { cache: "no-store" }
+        );
+        if (!response.ok) {
+          throw new Error(`Progress endpoint returned HTTP ${response.status}`);
+        }
+        const state = await response.json();
+        if (state.message) {
+          document.getElementById("loading-message").textContent = progressPrefix
+            ? `${progressPrefix}: ${state.message}`
+            : state.message;
+        }
+        if (state.complete) return;
+      } catch (error) {
+        if (!stopped) {
+          const detail = error instanceof Error ? error.message : String(error);
+          document.getElementById("loading-message").textContent =
+            `Live progress unavailable (${detail}); processing may still be running.`;
+        }
+        return;
+      }
+      await new Promise(resolve => setTimeout(resolve, 750));
+    }
+  };
+  void poll();
+  return () => { stopped = true; };
+}
+
+async function fetchWithProgress(url, options, progressPrefix) {
+  const operationId = crypto.randomUUID();
+  const stopProgressUpdates = startProgressUpdates(operationId, progressPrefix);
+  try {
+    return await fetch(url, {
+      ...options,
+      headers: {
+        ...(options.headers || {}),
+        "X-Progress-ID": operationId,
+      },
+    });
+  } finally {
+    stopProgressUpdates();
   }
-  document.getElementById("loading-progress").value = 100;
-  document.getElementById("loading-percent").textContent = "100%";
-  await new Promise(resolve => setTimeout(resolve, 350));
 }
 
 async function submitSubjectForm(event) {
@@ -1191,23 +1336,33 @@ async function submitSubjectForm(event) {
   }
   for (const file of edfFilesInput.files) formData.append("edf_files", file);
 
-  if (isUpdate && !confirm("Recalculate this subject's metrics and refresh diagnosis averages?")) {
+  const hasNewEdfs = edfFilesInput.files.length > 0;
+  const updateConfirmation = hasNewEdfs
+    ? "Recalculate this subject's metrics from the uploaded EDF files and refresh diagnosis averages?"
+    : "Save subject information without recalculating metrics? Diagnosis averages will still be updated.";
+  if (isUpdate && !confirm(updateConfirmation)) {
     return;
   }
   const url = isUpdate
     ? `/api/subjects/${encodeURIComponent(selectedSubject)}`
     : "/api/subjects";
   const method = isUpdate ? "PUT" : "POST";
-  setLoading(true);
+  const initialLoadingMessage = isUpdate && !hasNewEdfs
+    ? "Updating subject information and diagnosis averages..."
+    : "Uploading EDF files...";
+  setLoading(
+    true,
+    initialLoadingMessage
+  );
   try {
-    let response = await fetch(url, { method, body: formData });
+    let response = await fetchWithProgress(url, { method, body: formData });
     if (!isUpdate && response.status === 409) {
       const conflict = await response.json();
       setLoading(false);
       if (!confirm(`${conflict.error} Replace this subject and all its data?`)) return;
       formData.set("replace", "true");
-      setLoading(true);
-      response = await fetch(url, { method, body: formData });
+      setLoading(true, initialLoadingMessage);
+      response = await fetchWithProgress(url, { method, body: formData });
     }
     const result = await response.json();
     if (!response.ok) {
@@ -1217,18 +1372,156 @@ async function submitSubjectForm(event) {
       }
       throw new Error(result.error || "Subject update failed.");
     }
+    setLoading(true, "Refreshing the dataset and visualizations...");
     OPTIONS = result;
     refreshSubjectSelectors();
     subjectDialog.close();
     err.textContent = "";
     refresh();
     await loadCoherencePlots();
-    await completeLoading();
   } catch (error) {
     document.getElementById("subject-error").textContent = error.message;
   } finally {
     setLoading(false);
   }
+}
+
+function createBatchSubjectFormData(card) {
+  const formData = new FormData();
+  formData.append("subject", card.querySelector(".batch-subject-name").value.trim());
+  formData.append("age", card.querySelector(".batch-age").value);
+  formData.append("gender", card.querySelector(".batch-gender").value);
+  formData.append("meds", card.querySelector(".batch-meds").value);
+  formData.append("other_dx", card.querySelector(".batch-other-dx").value);
+  for (const checkbox of card.querySelectorAll('input[name="dx"]:checked')) {
+    formData.append("dx", checkbox.value);
+  }
+  for (const file of card.querySelector(".batch-edf-files").files) {
+    formData.append("edf_files", file);
+  }
+  return formData;
+}
+
+function markBatchCardComplete(card, status) {
+  card.dataset.saved = status === "Saved" ? "true" : "false";
+  card.dataset.skipped = status !== "Saved" ? "true" : "false";
+  card.querySelector(".batch-card-status").textContent = status;
+  for (const control of card.querySelectorAll("input, textarea")) {
+    control.disabled = true;
+  }
+}
+
+async function submitBatchUpload(event) {
+  event.preventDefault();
+  const errorElement = document.getElementById("batch-upload-error");
+  errorElement.textContent = "";
+  const cards = [...batchSubjectCards.querySelectorAll(".batch-subject-card")];
+  const pendingCards = cards.filter(
+    card => card.dataset.saved !== "true" && card.dataset.skipped !== "true"
+  );
+  if (!pendingCards.length) {
+    errorElement.textContent = "There are no subjects left to upload.";
+    return;
+  }
+  const names = cards.map(card =>
+    card.querySelector(".batch-subject-name").value.trim()
+  );
+  if (names.some(name => !name)) {
+    errorElement.textContent = "Every subject needs a name.";
+    return;
+  }
+  const normalizedNames = names.map(name => name.toLowerCase());
+  if (new Set(normalizedNames).size !== normalizedNames.length) {
+    errorElement.textContent = "Each subject in a batch must have a unique name.";
+    return;
+  }
+  if (!confirm(`Calculate and upload ${pendingCards.length} subject(s)?`)) return;
+
+  const submitButton = document.getElementById("submit-batch-upload");
+  submitButton.disabled = true;
+  const uploaded = [];
+  const skipped = [];
+  let latestOptions = OPTIONS;
+  let failedSubject = "";
+  let currentSubject = "";
+  let failureMessage = "";
+  try {
+    for (let index = 0; index < pendingCards.length; index += 1) {
+      const card = pendingCards[index];
+      const name = card.querySelector(".batch-subject-name").value.trim();
+      currentSubject = name;
+      const initialMessage =
+        `Uploading subject ${index + 1} of ${pendingCards.length}: ${name}`;
+      const formData = createBatchSubjectFormData(card);
+      setLoading(true, initialMessage);
+      let response = await fetchWithProgress("/api/subjects", {
+        method: "POST",
+        body: formData
+      }, `${index + 1}/${pendingCards.length} ${name}`);
+      if (response.status === 409) {
+        const conflict = await response.json();
+        setLoading(false);
+        if (!confirm(`${conflict.error} Replace this subject and all its data?`)) {
+          skipped.push(name);
+          markBatchCardComplete(card, "Skipped (name conflict)");
+          continue;
+        }
+        formData.set("replace", "true");
+        setLoading(true, initialMessage);
+        response = await fetchWithProgress("/api/subjects", {
+          method: "POST",
+          body: formData
+        }, `${index + 1}/${pendingCards.length} ${name}`);
+      }
+      const result = await response.json();
+      if (!response.ok) {
+        if (response.status === 401) {
+          adminAuthenticated = false;
+          updateAdminControls();
+        }
+        throw new Error(result.error || "Subject upload failed.");
+      }
+      latestOptions = result;
+      uploaded.push(name);
+      markBatchCardComplete(card, "Saved");
+    }
+  } catch (error) {
+    failedSubject = currentSubject || "current subject";
+    failureMessage = error instanceof Error ? error.message : String(error);
+  }
+
+  try {
+    if (uploaded.length) {
+      setLoading(true, "Refreshing the dataset and visualizations...");
+      OPTIONS = latestOptions;
+      refreshSubjectSelectors();
+      refresh();
+      await loadCoherencePlots();
+    }
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    failureMessage = failureMessage
+      ? `${failureMessage} Dataset refresh also failed: ${detail}`
+      : `Dataset refresh failed: ${detail}`;
+    failedSubject = failedSubject || "the refreshed dataset";
+  } finally {
+    setLoading(false);
+    submitButton.disabled = false;
+  }
+  if (failureMessage) {
+    const completed = uploaded.length
+      ? `${uploaded.length} subject(s) were saved${skipped.length ? `; ${skipped.length} conflict(s) were skipped` : ""}. `
+      : "";
+    errorElement.textContent =
+      `${completed}Batch stopped while processing ${failedSubject}: ${failureMessage} ` +
+      "Check the current subject before retrying; later subjects were not uploaded.";
+    return;
+  }
+
+  batchUploadDialog.close();
+  err.textContent = skipped.length
+    ? `Batch complete: uploaded ${uploaded.length} subject(s); skipped conflicts: ${skipped.join(", ")}.`
+    : "";
 }
 
 async function submitDeleteForm(event) {
@@ -1254,7 +1547,6 @@ async function submitDeleteForm(event) {
     err.textContent = "";
     refresh();
     await loadCoherencePlots();
-    await completeLoading();
   } catch (error) {
     document.getElementById("delete-error").textContent = error.message;
   } finally {
@@ -1354,8 +1646,14 @@ async function init() {
       populateSubjectForm(record);
     };
     subjectForm.addEventListener("submit", submitSubjectForm);
+    batchUploadForm.addEventListener("submit", submitBatchUpload);
     document.getElementById("cancel-subject").onclick = () => subjectDialog.close();
+    document.getElementById("cancel-batch-upload").onclick = () =>
+      batchUploadDialog.close();
+    document.getElementById("add-batch-subject").onclick = addBatchSubjectCard;
     document.getElementById("upload-subject").onclick = () => openSubjectDialog("create");
+    document.getElementById("batch-upload-subject").onclick =
+      openBatchUploadDialog;
     document.getElementById("update-subject").onclick = () => {
       if (!adminAuthenticated) {
         if (adminAuthConfigured) adminLoginDialog.showModal();

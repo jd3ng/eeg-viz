@@ -135,7 +135,7 @@ coherence_plot:
   defaults:
     pre_subject: "AA"
     post_subject: "AA-post"
-    control_subject: "Average: Typically Developing"
+    control_subject: "Average: Typically Developing (TD)"
     band: "Delta"
 
   # One subplot per group, drawn left-to-right.
@@ -232,7 +232,7 @@ nodal_plot:
   defaults:
     pre_subject: "AA"
     post_subject: "AA-post"
-    control_subject: "Average: Typically Developing"
+    control_subject: "Average: Typically Developing (TD)"
 
   groups:
 

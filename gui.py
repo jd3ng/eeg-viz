@@ -348,9 +348,12 @@ class MainWindow(QMainWindow):
         update_button.clicked.connect(self.update_subject)
         delete_button.clicked.connect(self.delete_subject)
 
-    def _run_subject_operation(self, operation, success_message):
+    def _run_subject_operation(
+        self, operation, success_message,
+        progress_message="Calculating metrics and updating diagnosis averages..."
+    ):
         progress = QProgressDialog(
-            "Calculating metrics and updating diagnosis averages...",
+            progress_message,
             None,
             0,
             0,
@@ -460,10 +463,17 @@ class MainWindow(QMainWindow):
         dialog = SubjectInfoDialog(self, record)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
+        has_new_edfs = bool(dialog.edf_paths)
         answer = QMessageBox.question(
             self,
-            "Recalculate Metrics",
-            "Recalculate this subject's metrics and update diagnosis averages?",
+            "Recalculate Metrics" if has_new_edfs else "Update Subject Info",
+            (
+                "Recalculate this subject's metrics from the uploaded EDF files "
+                "and update diagnosis averages?"
+                if has_new_edfs else
+                "Save the subject information without recalculating metrics? "
+                "Diagnosis averages will still be updated."
+            ),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -476,7 +486,16 @@ class MainWindow(QMainWindow):
             lambda: self.backend.update_subject(
                 record["subject"], info, paths, names
             ),
-            "Subject information, metrics, and diagnosis averages were updated.",
+            (
+                "Subject information, metrics, and diagnosis averages were updated."
+                if has_new_edfs else
+                "Subject information and diagnosis averages were updated."
+            ),
+            (
+                "Calculating metrics and updating diagnosis averages..."
+                if has_new_edfs else
+                "Updating subject information and diagnosis averages..."
+            ),
         )
 
     def delete_subject(self):

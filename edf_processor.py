@@ -51,6 +51,11 @@ def _finite_mean(values):
     return float(np.mean(finite)) if finite else None
 
 
+def _report_progress(progress_callback, message):
+    if progress_callback is not None:
+        progress_callback(message)
+
+
 def _load_preprocessed(edf_path):
     import mne
     from scipy.signal import detrend
@@ -130,12 +135,13 @@ def _dai_bands(x, y, sfreq):
     return result
 
 
-def _plv_bands(data, sfreq, channel_index):
+def _plv_bands(data, sfreq, channel_index, progress_callback=None):
     import mne
     from scipy.signal import hilbert
 
     results = {band: {} for band in FREQUENCY_BANDS}
     for band, (low, high) in FREQUENCY_BANDS.items():
+        _report_progress(progress_callback, f"Calculating PLV - {band} band")
         if high >= sfreq / 2:
             raise ValueError(
                 f"sampling frequency {sfreq:g} Hz cannot support the {band} PLV band"
@@ -205,7 +211,8 @@ def _gc_dai_pair(data, channel_index, restricted, source, target):
     return (f"{source}-{target}", float((forward - backward) / denominator))
 
 
-def _gc_dai(data, channel_index):
+def _gc_dai(data, channel_index, progress_callback=None):
+    _report_progress(progress_callback, "Calculating GC-DAI residual models")
     restricted = {
         electrode: _ar_residual_variance(data[index])
         for electrode, index in channel_index.items()
@@ -221,10 +228,23 @@ def _gc_dai(data, channel_index):
             ),
             pairs,
         )
-        return dict(item for item in values if item is not None)
+        results = []
+        for index, item in enumerate(values, start=1):
+            if item is not None:
+                results.append(item)
+            if (
+                index == 1
+                or index % 10 == 0
+                or index == len(pairs)
+            ):
+                _report_progress(
+                    progress_callback,
+                    f"Calculating GC-DAI pairs {index} of {len(pairs)}",
+                )
+        return dict(results)
 
 
-def _aperiodic(data, sfreq, channel_index):
+def _aperiodic(data, sfreq, channel_index, progress_callback=None):
     from fooof import FOOOF
     from scipy.signal import welch
 
@@ -242,6 +262,10 @@ def _aperiodic(data, sfreq, channel_index):
     result = {}
     channel_names = list(channel_index)
     for index, name in enumerate(channel_names):
+        _report_progress(
+            progress_callback,
+            f"Calculating Aperiodic metrics (channel {index + 1} of {len(channel_names)})",
+        )
         interpolated = np.interp(target_freqs, freqs, psds[index]) * 1e12
         model = FOOOF(
             peak_width_limits=[1, 8],
@@ -256,22 +280,37 @@ def _aperiodic(data, sfreq, channel_index):
     return result
 
 
-def _process_recording(edf_path):
+def _process_recording(edf_path, progress_callback=None):
+    _report_progress(progress_callback, "Loading and filtering EDF signals")
     data, sfreq, channel_names = _load_preprocessed(edf_path)
     channel_index = {name: index for index, name in enumerate(channel_names)}
+    _report_progress(progress_callback, "Calculating PLV")
+    plv = _plv_bands(data, sfreq, channel_index, progress_callback)
+    gc_dai = _gc_dai(data, channel_index, progress_callback)
+    aperiodic = _aperiodic(data, sfreq, channel_index, progress_callback)
     metrics = {
         "Coherence": {band: {} for band in FREQUENCY_BANDS},
         "DAI": {band: {} for band in FREQUENCY_BANDS},
-        "PLV": _plv_bands(data, sfreq, channel_index),
-        "GC-DAI": {"Broadband": _gc_dai(data, channel_index)},
-        "Aperiodic": {"Broadband": _aperiodic(data, sfreq, channel_index)},
+        "PLV": plv,
+        "GC-DAI": {"Broadband": gc_dai},
+        "Aperiodic": {"Broadband": aperiodic},
     }
-    for source, target in PAIRS:
-        if source not in channel_index or target not in channel_index:
-            continue
+    pairs = [
+        (source, target) for source, target in PAIRS
+        if source in channel_index and target in channel_index
+    ]
+    for index, (source, target) in enumerate(pairs, start=1):
         i, j = channel_index[source], channel_index[target]
         pair = f"{source}-{target}"
+        _report_progress(
+            progress_callback,
+            f"Calculating Coherence (pair {index} of {len(pairs)})",
+        )
         coh = _coherence_bands(data[i], data[j], sfreq)
+        _report_progress(
+            progress_callback,
+            f"Calculating DAI (pair {index} of {len(pairs)})",
+        )
         dai = _dai_bands(data[i], data[j], sfreq)
         for band in FREQUENCY_BANDS:
             if coh[band] is not None:
@@ -281,23 +320,32 @@ def _process_recording(edf_path):
     return metrics
 
 
-def compute_subject_metrics(edf_paths):
+def compute_subject_metrics(edf_paths, progress_callback=None):
     """Calculate all supported metrics and average valid features across EDFs."""
     paths = list(edf_paths)
     if not paths:
         raise ValueError("At least one EDF recording is required.")
 
     recordings = []
-    for path in paths:
+    for index, path in enumerate(paths, start=1):
         if os.path.splitext(path)[1].casefold() != ".edf":
             raise ValueError(f"{os.path.basename(path)} is not an EDF file.")
+        file_progress = lambda message: _report_progress(
+            progress_callback,
+            f"Processing file {index} of {len(paths)}: {message}",
+        )
         try:
-            recordings.append(_process_recording(path))
+            recordings.append(_process_recording(path, file_progress))
         except Exception as exc:
             raise ValueError(
                 f"Could not process {os.path.basename(path)}: {exc}"
             ) from exc
+        file_progress("Complete")
 
+    _report_progress(
+        progress_callback,
+        f"Averaging metrics across {len(recordings)} recordings",
+    )
     averaged = {}
     for metric in recordings[0]:
         averaged[metric] = {}
@@ -316,4 +364,5 @@ def compute_subject_metrics(edf_paths):
                 )
                 if value is not None:
                     averaged[metric][band][feature] = value
+    _report_progress(progress_callback, "Metric averaging complete")
     return averaged

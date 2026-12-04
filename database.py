@@ -13,6 +13,19 @@ import pandas as pd
 
 DIAGNOSES = ("ASD", "SA", "Ep", "TD")
 AVERAGE_PREFIX = "Average: "
+AVERAGE_DEFINITIONS = (
+    ("Average: Apraxia (SA)", "include", "SA"),
+    ("Average: Non-Apraxia", "exclude", "SA"),
+    ("Average: Seizure (Ep)", "include", "Ep"),
+    ("Average: Non-Seizure", "exclude", "Ep"),
+    ("Average: ASD", "include", "ASD"),
+    ("Average: Typically Developing (TD)", "include", "TD"),
+)
+AVERAGE_LABELS = tuple(label for label, _, _ in AVERAGE_DEFINITIONS)
+AVERAGE_GROUPS = {
+    label.casefold(): (mode, diagnosis)
+    for label, mode, diagnosis in AVERAGE_DEFINITIONS
+}
 LOGGER = logging.getLogger(__name__)
 
 
@@ -42,6 +55,7 @@ class SQLiteDataStore:
         self._lock = threading.RLock()
         self._initialize()
         self._import_legacy_if_needed()
+        self._remove_legacy_average_rows()
 
     @contextmanager
     def _connect(self):
@@ -324,40 +338,43 @@ class SQLiteDataStore:
                 "INSERT INTO settings (key, value) VALUES ('legacy_imported', '1')"
             )
 
+    def _remove_legacy_average_rows(self):
+        setting = "standardized_averages_migrated"
+        with self._lock, self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            migrated = connection.execute(
+                "SELECT value FROM settings WHERE key = ?",
+                (setting,),
+            ).fetchone()
+            if migrated:
+                return
+            connection.execute(
+                """DELETE FROM subjects
+                   WHERE is_average = 1
+                      OR lower(trim(name)) = 'control_avg'
+                      OR lower(trim(name)) LIKE 'average:%'"""
+            )
+            connection.execute(
+                "INSERT INTO settings (key, value) VALUES (?, '1')",
+                (setting,),
+            )
+
     def get_subjects(self):
         with self._lock, self._connect() as connection:
             names = [
                 row["name"] for row in connection.execute(
-                    "SELECT name FROM subjects ORDER BY name COLLATE NOCASE"
+                    """SELECT name FROM subjects
+                       WHERE is_average = 0
+                         AND lower(trim(name)) <> 'control_avg'
+                         AND lower(trim(name)) NOT LIKE 'average:%'
+                       ORDER BY name COLLATE NOCASE"""
                 )
             ]
-            diagnoses = {
-                row["diagnosis"] for row in connection.execute(
-                    "SELECT DISTINCT diagnosis FROM diagnoses"
-                )
-            }
-        generated = {
-            (AVERAGE_PREFIX + diagnosis).casefold()
-            for diagnosis in diagnoses
-        }
-        if "TD" in diagnoses:
-            generated.add("average: typically developing")
-        names = [
-            name for name in names
-            if name.casefold() not in generated
-        ]
-        names.extend(
-            AVERAGE_PREFIX + diagnosis
-            for diagnosis in DIAGNOSES
-            if diagnosis in diagnoses
-        )
+        names.extend(AVERAGE_LABELS)
         return sorted(
             set(names),
             key=lambda name: (
-                not (
-                    name.casefold().startswith("average")
-                    or name.casefold() == "control_avg"
-                ),
+                not name.casefold().startswith("average"),
                 name.casefold(),
             ),
         )
@@ -366,7 +383,10 @@ class SQLiteDataStore:
         with self._lock, self._connect() as connection:
             rows = connection.execute(
                 """SELECT id, name, age, gender, meds, other_dx, notes, legacy_dx
-                   FROM subjects WHERE is_average = 0
+                   FROM subjects
+                   WHERE is_average = 0
+                     AND lower(trim(name)) <> 'control_avg'
+                     AND lower(trim(name)) NOT LIKE 'average:%'
                    ORDER BY name COLLATE NOCASE"""
             ).fetchall()
             records = []
@@ -427,36 +447,57 @@ class SQLiteDataStore:
         return [(row["path"], row["original_name"]) for row in rows]
 
     def get_values(self, subject, metric, band):
-        average_diagnosis = None
-        if subject:
-            aliases = {"average: typically developing": "TD"}
-            for diagnosis in DIAGNOSES:
-                if subject.casefold() == (
-                    AVERAGE_PREFIX + diagnosis
-                ).casefold():
-                    average_diagnosis = diagnosis
-                    break
-            average_diagnosis = average_diagnosis or aliases.get(subject.casefold())
+        average_group = (
+            AVERAGE_GROUPS.get(subject.casefold())
+            if subject else None
+        )
+        if (
+            subject
+            and average_group is None
+            and (
+                subject.casefold().startswith(AVERAGE_PREFIX.casefold())
+                or subject.casefold() == "control_avg"
+            )
+        ):
+            return {}
 
         with self._lock, self._connect() as connection:
-            if average_diagnosis:
-                has_members = connection.execute(
-                    "SELECT 1 FROM diagnoses WHERE diagnosis = ? LIMIT 1",
-                    (average_diagnosis,)
-                ).fetchone()
-                if not has_members:
-                    average_diagnosis = None
-            if average_diagnosis:
-                rows = connection.execute(
-                    """SELECT metric_values.feature, AVG(metric_values.value) AS value
-                       FROM metric_values
-                       JOIN diagnoses ON diagnoses.subject_id = metric_values.subject_id
-                       JOIN subjects ON subjects.id = metric_values.subject_id
-                       WHERE diagnoses.diagnosis = ? AND subjects.is_average = 0
-                         AND metric_values.metric = ? AND metric_values.band = ?
-                       GROUP BY metric_values.feature""",
-                    (average_diagnosis, metric, band)
-                ).fetchall()
+            if average_group:
+                membership, diagnosis = average_group
+                if membership == "include":
+                    rows = connection.execute(
+                        """SELECT metric_values.feature,
+                                  AVG(metric_values.value) AS value
+                           FROM metric_values
+                           JOIN diagnoses
+                             ON diagnoses.subject_id = metric_values.subject_id
+                           JOIN subjects
+                             ON subjects.id = metric_values.subject_id
+                           WHERE diagnoses.diagnosis = ?
+                             AND subjects.is_average = 0
+                             AND metric_values.metric = ?
+                             AND metric_values.band = ?
+                           GROUP BY metric_values.feature""",
+                        (diagnosis, metric, band)
+                    ).fetchall()
+                else:
+                    rows = connection.execute(
+                        """SELECT metric_values.feature,
+                                  AVG(metric_values.value) AS value
+                           FROM metric_values
+                           JOIN subjects
+                             ON subjects.id = metric_values.subject_id
+                           WHERE subjects.is_average = 0
+                             AND NOT EXISTS (
+                                 SELECT 1 FROM diagnoses
+                                 WHERE diagnoses.subject_id = subjects.id
+                                   AND diagnoses.diagnosis = ?
+                             )
+                             AND metric_values.metric = ?
+                             AND metric_values.band = ?
+                           GROUP BY metric_values.feature""",
+                        (diagnosis, metric, band)
+                    ).fetchall()
             else:
                 rows = connection.execute(
                     """SELECT metric_values.feature, metric_values.value
@@ -546,7 +587,8 @@ class SQLiteDataStore:
                     )
                 )
                 connection.execute("DELETE FROM diagnoses WHERE subject_id = ?", (subject_id,))
-                connection.execute("DELETE FROM metric_values WHERE subject_id = ?", (subject_id,))
+                if metric_values is not None:
+                    connection.execute("DELETE FROM metric_values WHERE subject_id = ?", (subject_id,))
                 connection.execute("DELETE FROM recordings WHERE subject_id = ?", (subject_id,))
             else:
                 cursor = connection.execute(
@@ -568,7 +610,8 @@ class SQLiteDataStore:
                     "INSERT INTO diagnoses (subject_id, diagnosis) VALUES (?, ?)",
                     (subject_id, diagnosis)
                 )
-            self._insert_values(connection, subject_id, metric_values)
+            if metric_values is not None:
+                self._insert_values(connection, subject_id, metric_values)
             for path, original_name in recordings:
                 connection.execute(
                     """INSERT INTO recordings (subject_id, path, original_name)

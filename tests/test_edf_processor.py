@@ -26,12 +26,16 @@ class EDFProcessorTests(unittest.TestCase):
             ]
             for path in paths:
                 open(path, "wb").close()
+            progress = []
             with patch("edf_processor._process_recording", side_effect=[first, second]):
-                values = compute_subject_metrics(paths)
+                values = compute_subject_metrics(paths, progress.append)
 
         self.assertAlmostEqual(values["Coherence"]["Alpha"]["F3-F4"], 0.5)
         self.assertAlmostEqual(values["Coherence"]["Alpha"]["F3-F7"], 0.4)
         self.assertAlmostEqual(values["GC-DAI"]["Broadband"]["F3-F4"], 0.0)
+        self.assertIn("Processing file 1 of 2: Complete", progress)
+        self.assertIn("Processing file 2 of 2: Complete", progress)
+        self.assertIn("Averaging metrics across 2 recordings", progress)
 
     def test_non_edf_uploads_are_rejected(self):
         with self.assertRaisesRegex(ValueError, "not an EDF"):
@@ -50,7 +54,8 @@ class EDFProcessorTests(unittest.TestCase):
             "edf_processor._load_preprocessed",
             return_value=(signals, sample_rate, ["FP1", "FP2", "F3"]),
         ):
-            metrics = _process_recording("synthetic.edf")
+            progress = []
+            metrics = _process_recording("synthetic.edf", progress.append)
 
         self.assertEqual(
             set(metrics),
@@ -61,6 +66,12 @@ class EDFProcessorTests(unittest.TestCase):
         self.assertTrue(metrics["DAI"]["Alpha"])
         self.assertTrue(metrics["GC-DAI"]["Broadband"])
         self.assertTrue(metrics["Aperiodic"]["Broadband"])
+        self.assertIn("Loading and filtering EDF signals", progress)
+        self.assertIn("Calculating PLV - Alpha band", progress)
+        self.assertIn("Calculating GC-DAI residual models", progress)
+        self.assertTrue(any("Calculating Aperiodic metrics" in item for item in progress))
+        self.assertTrue(any("Calculating Coherence" in item for item in progress))
+        self.assertTrue(any("Calculating DAI" in item for item in progress))
 
 
 if __name__ == "__main__":

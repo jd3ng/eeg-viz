@@ -40,7 +40,7 @@ Task 3: extend the functionality of the GUI interface. write python functions or
 
 Add function to display two patients' EEG side by side, the two patients can be picked from the drop-down manual.
 
-Task 4: generate a plot similar to the image front_central_delta_left_vs_right.png in ./image_sample directory for AA and AA-post based on data in coherence.xlsx, use the row with label CONTROL_AVG as the control value. Put the plot in a new choice tab in the GUI.
+Task 4: generate a plot similar to the image front_central_delta_left_vs_right.png in ./image_sample directory for AA and AA-post using the dynamically calculated "Average: Typically Developing (TD)" as the control value. Put the plot in a new choice tab in the GUI.
 
 Added "- name: "Left Temporal-Central"
 pairs: ["C3-T3", "C3-T5", "CZ-T3", "CZ-T5"]
