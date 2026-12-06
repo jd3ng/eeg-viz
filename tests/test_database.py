@@ -151,6 +151,35 @@ class SQLiteDataStoreTests(unittest.TestCase):
                 [],
             )
 
+    def test_persistent_database_path_migrates_existing_data_and_survives_reopen(self):
+        source_store = SQLiteDataStore(self.config)
+        source_store.save_subject(
+            None,
+            {"subject": "Persisted-1", "dx": ["ASD"]},
+            {"Coherence": {"Alpha": {"F3-F4": 0.6}}},
+            [],
+        )
+        persistent_path = os.path.join(
+            self.data_directory, "persistent", "eeg.sqlite3"
+        )
+
+        with patch.dict(os.environ, {"EEGVIZ_DATABASE_FILE": persistent_path}):
+            migrated_store = SQLiteDataStore(self.config)
+            self.assertEqual(
+                migrated_store.get_values("Persisted-1", "Coherence", "Alpha"),
+                {"F3-F4": 0.6},
+            )
+            migrated_store.save_subject(
+                None,
+                {"subject": "Persisted-2", "dx": ["TD"]},
+                {"Coherence": {"Alpha": {"F3-F4": 0.8}}},
+                [],
+            )
+
+            reopened_store = SQLiteDataStore(self.config)
+            self.assertIn("Persisted-1", reopened_store.get_subjects())
+            self.assertIn("Persisted-2", reopened_store.get_subjects())
+
     def test_info_only_update_preserves_metrics_without_recalculation(self):
         store = SQLiteDataStore(self.config)
         metrics = {"Coherence": {"Alpha": {"F3-F4": 0.6}}}

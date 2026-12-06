@@ -27,6 +27,23 @@ files are processed on the user's computer; the web server accepts only subject
 information and computed metrics. For a custom web domain, set
 `EEGVIZ_ALLOWED_ORIGINS` to the exact web origin before starting the processor.
 
+## Persistent database on Render
+
+Render's default service filesystem is ephemeral. To keep uploaded subjects
+across service restarts and deploys, attach a persistent disk to the web service
+in Render with a mount path such as `/var/data`, then set this service
+environment variable:
+
+```text
+EEGVIZ_DATABASE_FILE=/var/data/eeg.sqlite3
+```
+
+On startup, if the configured database file already exists and the persistent
+database does not, the app copies the existing SQLite database to the persistent
+disk before opening it. This is a one-time migration and leaves the original
+database untouched. The database must reside on the mounted disk; setting the
+environment variable alone does not make an ephemeral path persistent.
+
 ## Code Structure
 
 `web_server.py` serves `web/index.html` and stores subject metadata and computed

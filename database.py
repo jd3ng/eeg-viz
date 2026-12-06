@@ -6,7 +6,7 @@ import os
 import re
 import sqlite3
 import threading
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 
 import pandas as pd
 
@@ -38,9 +38,17 @@ class SQLiteDataStore:
     def __init__(self, config):
         paths = config.get("paths", {})
         data_dir = paths.get("data_dir", ".")
-        self.path = paths.get(
-            "database_file",
-            os.path.join(data_dir, "eeg.sqlite3")
+        configured_path = os.path.abspath(
+            paths.get(
+                "database_file",
+                os.path.join(data_dir, "eeg.sqlite3"),
+            )
+        )
+        persistent_path = os.environ.get("EEGVIZ_DATABASE_FILE")
+        self.path = (
+            os.path.abspath(os.path.expanduser(persistent_path))
+            if persistent_path
+            else configured_path
         )
         self.legacy_paths = {
             "Coherence": paths.get("coherence_file"),
@@ -52,6 +60,20 @@ class SQLiteDataStore:
         }
         parent = os.path.dirname(os.path.abspath(self.path))
         os.makedirs(parent, exist_ok=True)
+        if (
+            persistent_path
+            and os.path.normcase(self.path) != os.path.normcase(configured_path)
+            and not os.path.exists(self.path)
+            and os.path.isfile(configured_path)
+        ):
+            with closing(sqlite3.connect(configured_path)) as source:
+                with closing(sqlite3.connect(self.path)) as destination:
+                    source.backup(destination)
+            LOGGER.info(
+                "Copied existing subject database from %s to %s",
+                configured_path,
+                self.path,
+            )
         self._lock = threading.RLock()
         self._initialize()
         self._import_legacy_if_needed()
