@@ -12,9 +12,9 @@ paths:
   # ./data subfolder of the project (where config.yaml lives). May be absolute.
   data_dir: "data"
 
-  # Legacy raw EEG path; new uploads are stored in upload_dir.
+  # Legacy raw EEG path used by desktop workflows.
   raw_eeg_dir: "raw"
-  # EDF recordings retained so subject metrics can be recalculated on edits.
+  # Local desktop uploads; the hosted web app stores metrics, not EDF files.
   upload_dir: "raw_uploads"
   # The relational database is initialized from the Excel files below once.
   database_file: "eeg.sqlite3"

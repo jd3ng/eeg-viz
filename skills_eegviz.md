@@ -16,18 +16,23 @@ and in the local environment before starting the app. Do not put credentials in
 `config.yaml` or commit them to source control. The browser uses a session that
 expires after eight hours; the desktop app stays authenticated until it exits.
 
+For EDF uploads from the web app, run the local processor in a second terminal:
+
+```powershell
+.\.venv\Scripts\python.exe .\local_processor_server.py
+```
+
+Copy its startup token into the web app's **Local Processor** settings. EDF
+files are processed on the user's computer; the web server accepts only subject
+information and computed metrics. For a custom web domain, set
+`EEGVIZ_ALLOWED_ORIGINS` to the exact web origin before starting the processor.
+
 ## Code Structure
 
-config.yaml ─► config.py
-                   │
-        ┌──────────┴───────────┐
- database.py                 edf_processor.py
- (SQLite + one-time      (EDF feature extraction)
-  Excel import)                  │
-        ├────────────── backend.py (EEGBackend)
-        │                    ├───────────────┐
-   gui.py (PyQt)       web_server.py ─► web/index.html
-   
+`web_server.py` serves `web/index.html` and stores subject metadata and computed
+metrics in SQLite. The page sends EDF files to `local_processor_server.py`, which
+uses the same `edf_processor.py` pipeline and returns metrics to the browser.
+The browser then sends only metadata and metrics to the web server.
 
 ## Task Instructions
 create a config.yaml file to contain all possible running parameters such as directory path for raw EEG data, csv or excel files for visualization, etc. main.py reads the config parameters and pass to other modules when needed

@@ -20,6 +20,7 @@ from data_manager import DataManager
 from colors import value_to_hex, difference_to_hex
 from database import DIAGNOSES, SubjectConflictError
 from edf_processor import compute_subject_metrics
+import math
 import os
 import shutil
 import uuid
@@ -169,6 +170,110 @@ class EEGBackend:
                 [path for path, _ in recordings], self._recordings_directory()
             )
             raise
+        self._remove_recordings(old_paths, self._recordings_directory())
+        if progress_callback is not None:
+            progress_callback("Refreshing dataset")
+        return self.options()
+
+    def _validate_computed_metrics(self, metrics):
+        if not isinstance(metrics, dict) or not metrics:
+            raise ValueError("Computed metrics are required.")
+
+        supported_metrics = set(self.metrics())
+        supported_bands = set(self.bands())
+        sanitized = {}
+        value_count = 0
+        feature_count = 0
+        for metric, bands in metrics.items():
+            if metric not in supported_metrics:
+                raise ValueError(f"Unsupported metric: {metric}")
+            if not isinstance(bands, dict):
+                raise ValueError(f"Invalid band data for {metric}.")
+            sanitized[metric] = {}
+            for band, features in bands.items():
+                allowed_bands = (
+                    {"Broadband"}
+                    if metric in {"GC-DAI", "Aperiodic"}
+                    else supported_bands
+                )
+                if band not in allowed_bands:
+                    raise ValueError(f"Unsupported band for {metric}: {band}")
+                if not isinstance(features, dict):
+                    raise ValueError(f"Invalid feature data for {metric}/{band}.")
+                sanitized[metric][band] = {}
+                for feature, raw_value in features.items():
+                    feature_count += 1
+                    if feature_count > 25000:
+                        raise ValueError("Computed metrics contain too many features.")
+                    if not isinstance(feature, str) or not feature or len(feature) > 120:
+                        raise ValueError("Metric feature names must be non-empty strings up to 120 characters.")
+                    if raw_value is None:
+                        sanitized[metric][band][feature] = None
+                        continue
+                    if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
+                        raise ValueError(f"Metric value for {feature} must be numeric.")
+                    value = float(raw_value)
+                    if not math.isfinite(value):
+                        raise ValueError(f"Metric value for {feature} must be finite.")
+                    sanitized[metric][band][feature] = value
+                    value_count += 1
+        missing_metrics = supported_metrics - set(metrics)
+        if missing_metrics:
+            raise ValueError(
+                "Missing metric families: " + ", ".join(sorted(missing_metrics))
+            )
+        if value_count == 0:
+            raise ValueError("Computed metrics contain no numeric values.")
+        return sanitized
+
+    def create_subject_from_metrics(
+        self, info, metrics, replace=False, progress_callback=None
+    ):
+        name = self._validate_subject_info(info)
+        editable_names = {
+            record["subject"].casefold()
+            for record in self.data.get_subject_records()
+        }
+        subject_names = {item.casefold() for item in self.subjects()}
+        if name.casefold() in subject_names and name.casefold() not in editable_names:
+            raise ValueError("Diagnosis averages and imported aggregate rows are reserved names.")
+        if name.casefold() in editable_names and not replace:
+            raise SubjectConflictError(name)
+        metric_values = self._validate_computed_metrics(metrics)
+        if progress_callback is not None:
+            progress_callback("Saving locally computed metrics and updating diagnosis averages")
+        old_paths = self.data.store.save_subject(
+            name if replace else None,
+            info,
+            metric_values,
+            [],
+            replace=replace,
+        )
+        self._remove_recordings(old_paths, self._recordings_directory())
+        if progress_callback is not None:
+            progress_callback("Refreshing dataset")
+        return self.options()
+
+    def update_subject_from_metrics(
+        self, old_name, info, metrics, progress_callback=None
+    ):
+        editable_names = {
+            record["subject"].casefold()
+            for record in self.data.get_subject_records()
+        }
+        if old_name.casefold() not in editable_names:
+            raise KeyError("Subject not found.")
+        name = self._validate_subject_info(info)
+        if name.casefold() != old_name.casefold():
+            all_names = {item.casefold() for item in self.subjects()}
+            if name.casefold() in all_names:
+                raise SubjectConflictError(name)
+        metric_values = self._validate_computed_metrics(metrics)
+        if progress_callback is not None:
+            progress_callback("Saving locally computed metrics and updating diagnosis averages")
+        old_paths = self.data.store.save_subject(
+            old_name, info, metric_values, [], replace=True
+        )
         self._remove_recordings(old_paths, self._recordings_directory())
         if progress_callback is not None:
             progress_callback("Refreshing dataset")

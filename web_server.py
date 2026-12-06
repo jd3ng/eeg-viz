@@ -16,8 +16,9 @@ Endpoints:
     GET /api/connectivity?subject=&metric=&band=
     GET /api/compare?a=&b=&metric=&band=     -> two-patient side-by-side payload
     GET /api/coherence_line?pre=&post=&band=&control=
-    POST /api/subjects                       -> upload EDFs and create/replace a subject
-    PUT /api/subjects/<name>                 -> recalculate and update a subject
+    POST /api/subjects/metrics               -> save locally computed metrics
+    PUT /api/subjects/<name>/metrics         -> update with locally computed metrics
+    PUT /api/subjects/<name>                 -> update information without EDFs
     DELETE /api/subjects/<name>              -> permanently remove a subject
 
 Subject-management requests require an admin session.
@@ -27,12 +28,9 @@ import json
 import os
 import secrets
 import sys
-import tempfile
 import threading
 import time
 import traceback
-from email import policy
-from email.parser import BytesParser
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
@@ -46,7 +44,7 @@ WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 
 # One shared backend instance (loads the workbooks once at startup).
 BACKEND = EEGBackend(load_config())
-MAX_REQUEST_BYTES = 1_000_000_000
+MAX_REQUEST_BYTES = 10_000_000
 SESSION_COOKIE = "eeg_admin_session"
 SESSION_MAX_AGE = 8 * 60 * 60
 SESSIONS = {}
@@ -117,58 +115,11 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _read_json(self):
+    def _read_json(self, max_bytes=MAX_REQUEST_BYTES):
         length = int(self.headers.get("Content-Length", "0"))
-        if length > MAX_REQUEST_BYTES:
+        if length > max_bytes:
             raise ValueError("Request exceeds the upload size limit.")
         return json.loads(self.rfile.read(length).decode("utf-8"))
-
-    def _read_multipart(self):
-        length = int(self.headers.get("Content-Length", "0"))
-        if length <= 0 or length > MAX_REQUEST_BYTES:
-            raise ValueError("Missing or oversized upload request.")
-        content_type = self.headers.get("Content-Type", "")
-        headers = (
-            f"Content-Type: {content_type}\r\n"
-            "MIME-Version: 1.0\r\n\r\n"
-        ).encode("ascii")
-        message = BytesParser(policy=policy.default).parsebytes(
-            headers + self.rfile.read(length)
-        )
-        if not message.is_multipart():
-            raise ValueError("Expected multipart form data.")
-
-        fields = {}
-        files = []
-        try:
-            for part in message.iter_parts():
-                disposition = part.get_content_disposition()
-                name = part.get_param("name", header="content-disposition")
-                if disposition != "form-data" or not name:
-                    continue
-                payload = part.get_payload(decode=True) or b""
-                filename = part.get_filename()
-                if filename:
-                    if os.path.splitext(filename)[1].casefold() != ".edf":
-                        raise ValueError(f"{filename} is not an EDF file.")
-                    handle = tempfile.NamedTemporaryFile(delete=False, suffix=".edf")
-                    try:
-                        handle.write(payload)
-                    finally:
-                        handle.close()
-                    files.append((handle.name, os.path.basename(filename)))
-                else:
-                    fields.setdefault(name, []).append(
-                        payload.decode(part.get_content_charset() or "utf-8").strip()
-                    )
-        except Exception:
-            for path, _ in files:
-                try:
-                    os.remove(path)
-                except FileNotFoundError:
-                    pass
-            raise
-        return fields, files
 
     def _check_mutation_origin(self):
         host_header = self.headers.get("Host", "").casefold()
@@ -401,33 +352,37 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_api_error(exc)
             return
 
-        temporary_files = []
         operation_id = self._operation_progress_id()
         try:
             if not self._authorize_mutation():
                 return
-            _set_operation_progress(operation_id, "Receiving uploaded EDF files")
-            if path != "/api/subjects":
+            if path == "/api/subjects":
+                self._send_json(
+                    {
+                        "error": (
+                            "EDF files must be processed by the local processor. "
+                            "Submit locally computed metrics to /api/subjects/metrics."
+                        )
+                    },
+                    status=410,
+                )
+                return
+            if path != "/api/subjects/metrics":
                 self.send_error(404, "Not found")
                 return
-            fields, files = self._read_multipart()
-            temporary_files = [path for path, _ in files]
-            diagnoses = fields.get("dx", [])
-            info = {
-                "subject": fields.get("subject", [""])[0],
-                "dx": diagnoses,
-                "other_dx": fields.get("other_dx", [""])[0],
-                "age": fields.get("age", [""])[0],
-                "gender": fields.get("gender", [""])[0],
-                "meds": fields.get("meds", [""])[0],
-            }
-            if not files:
-                raise ValueError("Upload at least one EDF recording.")
-            result = BACKEND.create_subject(
-                info,
-                [path for path, _ in files],
-                [name for _, name in files],
-                replace=fields.get("replace", ["false"])[0].casefold() == "true",
+            payload = self._read_json(max_bytes=10_000_000)
+            if not isinstance(payload, dict) or not isinstance(payload.get("info"), dict):
+                raise ValueError("Expected subject information and computed metrics.")
+            if set(payload) - {"info", "metrics", "replace"}:
+                raise ValueError("Unexpected fields in computed subject data.")
+            replace = payload.get("replace", False)
+            if not isinstance(replace, bool):
+                raise ValueError("The replace option must be a boolean.")
+            _set_operation_progress(operation_id, "Saving locally computed metrics")
+            result = BACKEND.create_subject_from_metrics(
+                payload["info"],
+                payload.get("metrics"),
+                replace=replace,
                 progress_callback=lambda message: _set_operation_progress(
                     operation_id, message
                 ),
@@ -436,15 +391,9 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._send_api_error(exc)
         finally:
-            for path in temporary_files:
-                try:
-                    os.remove(path)
-                except FileNotFoundError:
-                    pass
             _finish_operation_progress(operation_id)
 
     def do_PUT(self):
-        temporary_files = []
         operation_id = self._operation_progress_id()
         try:
             if not self._authorize_mutation():
@@ -452,38 +401,57 @@ class Handler(BaseHTTPRequestHandler):
             _set_operation_progress(operation_id, "Receiving update data")
             parsed = urlparse(self.path)
             parts = parsed.path.strip("/").split("/")
-            if len(parts) != 3 or parts[:2] != ["api", "subjects"]:
+            if parts[:2] != ["api", "subjects"]:
                 self.send_error(404, "Not found")
                 return
-            old_name = unquote(parts[2])
-            fields, files = self._read_multipart()
-            temporary_files = [path for path, _ in files]
-            info = {
-                "subject": fields.get("subject", [""])[0],
-                "dx": fields.get("dx", []),
-                "other_dx": fields.get("other_dx", [""])[0],
-                "age": fields.get("age", [""])[0],
-                "gender": fields.get("gender", [""])[0],
-                "meds": fields.get("meds", [""])[0],
-            }
-            result = BACKEND.update_subject(
-                old_name,
-                info,
-                [path for path, _ in files] if files else None,
-                [name for _, name in files] if files else None,
-                progress_callback=lambda message: _set_operation_progress(
-                    operation_id, message
-                ),
-            )
+            if len(parts) == 4 and parts[3] == "metrics":
+                old_name = unquote(parts[2])
+                payload = self._read_json(max_bytes=10_000_000)
+                if not isinstance(payload, dict) or not isinstance(payload.get("info"), dict):
+                    raise ValueError("Expected subject information and computed metrics.")
+                if set(payload) != {"info", "metrics"}:
+                    raise ValueError("Unexpected fields in computed subject data.")
+                result = BACKEND.update_subject_from_metrics(
+                    old_name,
+                    payload["info"],
+                    payload.get("metrics"),
+                    progress_callback=lambda message: _set_operation_progress(
+                        operation_id, message
+                    ),
+                )
+            elif len(parts) == 3:
+                old_name = unquote(parts[2])
+                content_type = self.headers.get("Content-Type", "").split(";", 1)[0]
+                if content_type.strip().casefold() != "application/json":
+                    self._send_json(
+                        {
+                            "error": (
+                                "EDF files are not accepted by this server. "
+                                "Send JSON subject information or use the local processor."
+                            )
+                        },
+                        status=415,
+                    )
+                    return
+                payload = self._read_json(max_bytes=1_000_000)
+                if not isinstance(payload, dict) or not isinstance(payload.get("info"), dict):
+                    raise ValueError("Expected subject information.")
+                if set(payload) != {"info"}:
+                    raise ValueError("Unexpected fields in subject information.")
+                result = BACKEND.update_subject(
+                    old_name,
+                    payload["info"],
+                    progress_callback=lambda message: _set_operation_progress(
+                        operation_id, message
+                    ),
+                )
+            else:
+                self.send_error(404, "Not found")
+                return
             self._send_json(result)
         except Exception as exc:
             self._send_api_error(exc)
         finally:
-            for path in temporary_files:
-                try:
-                    os.remove(path)
-                except FileNotFoundError:
-                    pass
             _finish_operation_progress(operation_id)
 
     def do_DELETE(self):

@@ -185,6 +185,75 @@ class SQLiteDataStoreTests(unittest.TestCase):
             {"F3-F4": 0.6},
         )
 
+    def test_precomputed_metrics_update_database_without_storing_edfs(self):
+        store = SQLiteDataStore(self.config)
+        backend = EEGBackend(self.config, data=DataManager(self.config))
+        backend.options = lambda: {}
+        first_metrics = {
+            "Coherence": {"Alpha": {"F3-F4": 0.4}},
+            "PLV": {"Alpha": {}},
+            "DAI": {"Alpha": {}},
+            "GC-DAI": {"Broadband": {"F3-F4": 0.2}},
+            "Aperiodic": {"Broadband": {}},
+        }
+
+        backend.create_subject_from_metrics(
+            {"subject": "Local-1", "dx": ["ASD"]},
+            first_metrics,
+        )
+
+        self.assertEqual(store.get_recordings("Local-1"), [])
+        self.assertEqual(
+            store.get_values("Local-1", "Coherence", "Alpha"),
+            {"F3-F4": 0.4},
+        )
+        self.assertEqual(
+            store.get_values("Average: ASD", "Coherence", "Alpha"),
+            {"F3-F4": 0.4},
+        )
+
+        backend.update_subject_from_metrics(
+            "Local-1",
+            {"subject": "Local-1", "dx": ["TD"]},
+            {
+                "Coherence": {"Alpha": {"F3-F4": 0.8}},
+                "PLV": {"Alpha": {}},
+                "DAI": {"Alpha": {}},
+                "GC-DAI": {"Broadband": {}},
+                "Aperiodic": {"Broadband": {}},
+            },
+        )
+        self.assertEqual(
+            store.get_values("Average: ASD", "Coherence", "Alpha"),
+            {},
+        )
+        self.assertEqual(
+            store.get_values(
+                "Average: Typically Developing (TD)", "Coherence", "Alpha"
+            ),
+            {"F3-F4": 0.8},
+        )
+        self.assertEqual(store.get_recordings("Local-1"), [])
+
+    def test_precomputed_metrics_reject_unknown_families_and_nonfinite_values(self):
+        backend = EEGBackend(self.config, data=DataManager(self.config))
+        with self.assertRaisesRegex(ValueError, "Unsupported metric"):
+            backend.create_subject_from_metrics(
+                {"subject": "Invalid-1", "dx": []},
+                {"Unknown": {"Alpha": {"F3-F4": 0.4}}},
+            )
+        with self.assertRaisesRegex(ValueError, "must be finite"):
+            backend.create_subject_from_metrics(
+                {"subject": "Invalid-2", "dx": []},
+                {
+                    "Coherence": {"Alpha": {"F3-F4": float("inf")}},
+                    "PLV": {"Alpha": {}},
+                    "DAI": {"Alpha": {}},
+                    "GC-DAI": {"Broadband": {}},
+                    "Aperiodic": {"Broadband": {}},
+                },
+            )
+
     def test_import_migrates_metadata_and_metrics_without_exposing_aggregate_rows(self):
         info_path = os.path.join(self.data_directory, "patientinfo.xlsx")
         metrics_path = os.path.join(self.data_directory, "coherence.xlsx")
