@@ -141,16 +141,7 @@ class EEGBackend:
         self, info, edf_paths, display_names, replace=False,
         progress_callback=None
     ):
-        name = self._validate_subject_info(info)
-        editable_names = {
-            record["subject"].casefold()
-            for record in self.data.get_subject_records()
-        }
-        subject_names = {item.casefold() for item in self.subjects()}
-        if name.casefold() in subject_names and name.casefold() not in editable_names:
-            raise ValueError("Diagnosis averages and imported aggregate rows are reserved names.")
-        if name.casefold() in editable_names and not replace:
-            raise SubjectConflictError(name)
+        name = self.validate_subject_creation(info, replace=replace)
         metrics = compute_subject_metrics(edf_paths, progress_callback)
         if progress_callback is not None:
             progress_callback("Copying uploaded EDF files")
@@ -174,6 +165,19 @@ class EEGBackend:
         if progress_callback is not None:
             progress_callback("Refreshing dataset")
         return self.options()
+
+    def validate_subject_creation(self, info, replace=False):
+        name = self._validate_subject_info(info)
+        editable_names = {
+            record["subject"].casefold()
+            for record in self.data.get_subject_records()
+        }
+        subject_names = {item.casefold() for item in self.subjects()}
+        if name.casefold() in subject_names and name.casefold() not in editable_names:
+            raise ValueError("Diagnosis averages and imported aggregate rows are reserved names.")
+        if name.casefold() in editable_names and not replace:
+            raise SubjectConflictError(name)
+        return name
 
     def _validate_computed_metrics(self, metrics):
         if not isinstance(metrics, dict) or not metrics:
@@ -229,16 +233,7 @@ class EEGBackend:
     def create_subject_from_metrics(
         self, info, metrics, replace=False, progress_callback=None
     ):
-        name = self._validate_subject_info(info)
-        editable_names = {
-            record["subject"].casefold()
-            for record in self.data.get_subject_records()
-        }
-        subject_names = {item.casefold() for item in self.subjects()}
-        if name.casefold() in subject_names and name.casefold() not in editable_names:
-            raise ValueError("Diagnosis averages and imported aggregate rows are reserved names.")
-        if name.casefold() in editable_names and not replace:
-            raise SubjectConflictError(name)
+        name = self.validate_subject_creation(info, replace=replace)
         metric_values = self._validate_computed_metrics(metrics)
         if progress_callback is not None:
             progress_callback("Saving locally computed metrics and updating diagnosis averages")

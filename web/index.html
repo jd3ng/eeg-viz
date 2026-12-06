@@ -187,7 +187,7 @@
     <span id="admin-status" role="status">Checking admin access...</span>
     <button id="admin-logout" type="button" hidden>Logout</button>
     <button id="local-processor-settings" type="button" disabled>Local Processor</button>
-    <span id="local-processor-status" role="status">Local processor not configured</span>
+    <span id="local-processor-status" role="status">Server processing (local optional)</span>
     <button id="upload-subject" type="button" disabled>Upload Subject</button>
     <button id="batch-upload-subject" type="button" disabled>Batch Upload Subjects</button>
     <button id="update-subject" type="button" disabled>Update Subject Info</button>
@@ -280,8 +280,9 @@
 
 <dialog id="local-processor-dialog">
   <form id="local-processor-form">
-    <h2>Local EDF Processor</h2>
-    <p>In the project folder, run <code>.\.venv\Scripts\python.exe .\local_processor_server.py</code>. EDF files are processed on this computer; only subject information and calculated metrics are sent to Render.</p>
+    <h2>Optional Local EDF Processor</h2>
+    <p>Configure this only if you want EDFs processed on this computer. Otherwise, EDFs are sent to the server for processing and temporary copies are deleted when processing finishes.</p>
+    <p>To use local processing, run <code>.\.venv\Scripts\python.exe .\local_processor_server.py</code> in the project folder. Only subject information and calculated metrics are then sent to the server.</p>
     <p>Copy the token printed in the terminal. If your browser asks to allow local-network access, allow it for this app.</p>
     <div class="form-row">
       <label for="local-processor-url">Local processor URL</label>
@@ -296,6 +297,7 @@
     <div class="dialog-actions">
       <button type="button" id="test-local-processor">Test Connection</button>
       <button type="submit">Save Settings</button>
+      <button type="button" id="clear-local-processor">Use Server Processing</button>
       <button type="button" id="cancel-local-processor">Cancel</button>
     </div>
   </form>
@@ -333,7 +335,7 @@
     <div class="form-row">
       <label for="edf-files">EDF files (multiple allowed)</label>
       <input id="edf-files" name="edf_files" type="file" accept=".edf" multiple>
-      <small id="edf-help">Select at least one recording. Multiple recordings are averaged.</small>
+      <small id="edf-help">Select at least one recording. Multiple recordings are averaged. Without a local processor, EDFs are sent to the server and temporary copies are deleted after processing.</small>
     </div>
     <div id="subject-error" class="dialog-error"></div>
     <div class="dialog-actions">
@@ -346,7 +348,7 @@
 <dialog id="batch-upload-dialog" class="batch-upload-dialog">
   <form id="batch-upload-form">
     <h2>Batch Upload Subjects</h2>
-    <p>Each card represents one subject. Multiple EDF recordings on a card are averaged together.</p>
+    <p>Each card represents one subject. Multiple EDF recordings on a card are averaged together. Without a local processor, EDFs are sent to the server and temporary copies are deleted after processing.</p>
     <div id="batch-subject-cards"></div>
     <button id="add-batch-subject" type="button">Add Another Subject</button>
     <div id="batch-upload-error" class="dialog-error" role="alert"></div>
@@ -1087,7 +1089,9 @@ function updateAdminControls() {
     ? "Admin authentication is not configured"
     : adminAuthenticated ? "Admin signed in" : "Login required";
   document.getElementById("local-processor-status").textContent =
-    localProcessorToken ? "Local processor configured" : "Local processor not configured";
+    localProcessorToken
+      ? "Local processor configured"
+        : "Server processing (local optional)";
 }
 
 function openLocalProcessorSettings() {
@@ -1156,6 +1160,14 @@ function saveLocalProcessorSettings(event) {
   } catch (error) {
     errorElement.textContent = error instanceof Error ? error.message : String(error);
   }
+}
+
+function clearLocalProcessorSettings() {
+  sessionStorage.removeItem("eegviz.localProcessorURL");
+  sessionStorage.removeItem("eegviz.localProcessorToken");
+  localProcessorToken = "";
+  updateAdminControls();
+  localProcessorDialog.close();
 }
 
 async function refreshAdminStatus() {
@@ -1454,6 +1466,52 @@ async function computeMetricsLocally(files, progressPrefix) {
   }
 }
 
+async function prepareSubjectSubmission(
+  info,
+  files,
+  isUpdate,
+  subjectName,
+  progressLabel
+) {
+  const method = isUpdate ? "PUT" : "POST";
+  if (localProcessorToken) {
+    const metrics = await computeMetricsLocally(files, progressLabel);
+    const payload = { info, metrics };
+    if (!isUpdate) payload.replace = false;
+    const url = isUpdate
+      ? `/api/subjects/${encodeURIComponent(subjectName)}/metrics`
+      : "/api/subjects/metrics";
+    return {
+      local: true,
+      send: replace => {
+        if (!isUpdate) payload.replace = replace;
+        return fetchWithProgress(url, {
+          method,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        }, progressLabel);
+      }
+    };
+  }
+
+  const formData = new FormData();
+  formData.append("info", JSON.stringify(info));
+  for (const file of files) formData.append("edf_files", file);
+  const url = isUpdate
+    ? `/api/subjects/${encodeURIComponent(subjectName)}`
+    : "/api/subjects";
+  return {
+    local: false,
+    send: replace => {
+      if (!isUpdate) formData.set("replace", String(replace));
+      return fetchWithProgress(url, {
+        method,
+        body: formData
+      }, progressLabel);
+    }
+  };
+}
+
 async function fetchWithProgress(url, options, progressPrefix) {
   const operationId = crypto.randomUUID();
   const stopProgressUpdates = startProgressUpdates(operationId, progressPrefix);
@@ -1484,9 +1542,14 @@ async function submitSubjectForm(event) {
       .map(checkbox => checkbox.value)
   };
   const hasNewEdfs = edfFilesInput.files.length > 0;
-  const calculateLocally = !isUpdate || hasNewEdfs;
+  const calculateMetrics = !isUpdate || hasNewEdfs;
+  if (!isUpdate && !hasNewEdfs) {
+    document.getElementById("subject-error").textContent =
+      "Upload at least one EDF recording for a new subject.";
+    return;
+  }
   const updateConfirmation = hasNewEdfs
-    ? "Process these EDFs on this computer, replace the current metrics, and update diagnosis averages?"
+    ? "Process these EDFs, replace the current metrics, and update diagnosis averages?"
     : "Save subject information without recalculating metrics? Diagnosis averages will still be updated.";
   if (isUpdate && !confirm(updateConfirmation)) {
     return;
@@ -1494,26 +1557,35 @@ async function submitSubjectForm(event) {
 
   let url = `/api/subjects/${encodeURIComponent(selectedSubject)}`;
   let method = "PUT";
-  let computedPayload = null;
-  setLoading(true, calculateLocally
-    ? "Preparing local EDF processing..."
+  let submission = null;
+  setLoading(true, calculateMetrics
+    ? localProcessorToken
+      ? "Preparing local EDF processing..."
+      : "Uploading EDFs for server-side processing..."
     : "Updating subject information and diagnosis averages...");
   try {
     let response;
-    if (calculateLocally) {
+    if (calculateMetrics) {
       const progressLabel = info.subject || "New subject";
-      const metrics = await computeMetricsLocally(edfFilesInput.files, progressLabel);
-      computedPayload = { info, metrics, replace: false };
-      url = isUpdate
-        ? `/api/subjects/${encodeURIComponent(selectedSubject)}/metrics`
-        : "/api/subjects/metrics";
+      submission = await prepareSubjectSubmission(
+        info,
+        edfFilesInput.files,
+        isUpdate,
+        selectedSubject,
+        progressLabel
+      );
+      setLoading(true, submission.local
+        ? "Saving locally computed metrics to the dataset..."
+        : "Processing EDFs on the server...");
+      url = submission.local
+        ? isUpdate
+          ? `/api/subjects/${encodeURIComponent(selectedSubject)}/metrics`
+          : "/api/subjects/metrics"
+        : isUpdate
+          ? `/api/subjects/${encodeURIComponent(selectedSubject)}`
+          : "/api/subjects";
       method = isUpdate ? "PUT" : "POST";
-      setLoading(true, "Saving locally computed metrics to the dataset...");
-      response = await fetchWithProgress(url, {
-        method,
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(computedPayload)
-      }, progressLabel);
+      response = await submission.send(false);
     } else {
       response = await fetchWithProgress(url, {
         method,
@@ -1526,13 +1598,10 @@ async function submitSubjectForm(event) {
       const conflict = await response.json();
       setLoading(false);
       if (!confirm(`${conflict.error} Replace this subject and all its data?`)) return;
-      computedPayload.replace = true;
-      setLoading(true, "Replacing the subject with locally computed metrics...");
-      response = await fetchWithProgress(url, {
-        method,
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(computedPayload)
-      }, info.subject);
+      setLoading(true, submission.local
+        ? "Replacing the subject with locally computed metrics..."
+        : "Processing EDFs on the server and replacing the subject...");
+      response = await submission.send(true);
     }
     const result = await response.json();
     if (!response.ok) {
@@ -1618,18 +1687,24 @@ async function submitBatchUpload(event) {
       currentSubject = name;
       const progressLabel = `${index + 1}/${pendingCards.length} ${name}`;
       const info = getBatchSubjectInfo(card);
-      setLoading(true, `Processing subject ${progressLabel} on this computer...`);
-      const metrics = await computeMetricsLocally(
-        card.querySelector(".batch-edf-files").files,
+      const files = card.querySelector(".batch-edf-files").files;
+      if (!files.length) {
+        throw new Error(`${name} needs at least one EDF recording.`);
+      }
+      setLoading(true, localProcessorToken
+        ? `Processing subject ${progressLabel} on this computer...`
+        : `Uploading subject ${progressLabel} for server-side processing...`);
+      const submission = await prepareSubjectSubmission(
+        info,
+        files,
+        false,
+        name,
         progressLabel
       );
-      const payload = { info, metrics, replace: false };
-      setLoading(true, "Saving locally computed metrics to the dataset...");
-      let response = await fetchWithProgress("/api/subjects/metrics", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-      }, progressLabel);
+      setLoading(true, submission.local
+        ? "Saving locally computed metrics to the dataset..."
+        : "Processing EDFs on the server...");
+      let response = await submission.send(false);
       if (response.status === 409) {
         const conflict = await response.json();
         setLoading(false);
@@ -1638,13 +1713,10 @@ async function submitBatchUpload(event) {
           markBatchCardComplete(card, "Skipped (name conflict)");
           continue;
         }
-        payload.replace = true;
-        setLoading(true, "Replacing the subject with locally computed metrics...");
-        response = await fetchWithProgress("/api/subjects/metrics", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload)
-        }, progressLabel);
+        setLoading(true, submission.local
+          ? "Replacing the subject with locally computed metrics..."
+          : "Processing EDFs on the server and replacing the subject...");
+        response = await submission.send(true);
       }
       const result = await response.json();
       if (!response.ok) {
@@ -1819,6 +1891,8 @@ async function init() {
       testLocalProcessorConnection;
     document.getElementById("cancel-local-processor").onclick = () =>
       localProcessorDialog.close();
+    document.getElementById("clear-local-processor").onclick =
+      clearLocalProcessorSettings;
     editSubjectSelect.onchange = () => {
       const record = OPTIONS.subject_records.find(
         item => item.subject === editSubjectSelect.value

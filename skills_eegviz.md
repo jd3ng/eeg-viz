@@ -16,15 +16,20 @@ and in the local environment before starting the app. Do not put credentials in
 `config.yaml` or commit them to source control. The browser uses a session that
 expires after eight hours; the desktop app stays authenticated until it exits.
 
-For EDF uploads from the web app, run the local processor in a second terminal:
+Local EDF processing is optional. If desired, run the local processor in a
+second terminal:
 
 ```powershell
 .\.venv\Scripts\python.exe .\local_processor_server.py
 ```
 
-Copy its startup token into the web app's **Local Processor** settings. EDF
-files are processed on the user's computer; the web server accepts only subject
-information and computed metrics. For a custom web domain, set
+Copy its startup token into the web app's **Local Processor** settings. With
+local processing configured, EDF files are processed on the user's computer
+and only subject information and computed metrics are sent to the web server.
+Without it, the web server processes the uploaded EDF files in a temporary
+directory and deletes those temporary files after the operation completes,
+including on processing errors. EDF files are never retained as subject
+recordings. For a custom web domain, set
 `EEGVIZ_ALLOWED_ORIGINS` to the exact web origin before starting the processor.
 
 ## Persistent database on Render

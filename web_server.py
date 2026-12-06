@@ -16,9 +16,10 @@ Endpoints:
     GET /api/connectivity?subject=&metric=&band=
     GET /api/compare?a=&b=&metric=&band=     -> two-patient side-by-side payload
     GET /api/coherence_line?pre=&post=&band=&control=
+    POST /api/subjects                       -> process temporary EDF uploads
     POST /api/subjects/metrics               -> save locally computed metrics
+    PUT /api/subjects/<name>                 -> update info or process temporary EDFs
     PUT /api/subjects/<name>/metrics         -> update with locally computed metrics
-    PUT /api/subjects/<name>                 -> update information without EDFs
     DELETE /api/subjects/<name>              -> permanently remove a subject
 
 Subject-management requests require an admin session.
@@ -28,10 +29,13 @@ import json
 import os
 import secrets
 import sys
+import tempfile
 import threading
 import time
 import traceback
+from email import policy
 from http.cookies import CookieError, SimpleCookie
+from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
 
@@ -39,12 +43,14 @@ from config import load_config
 from backend import EEGBackend
 from auth import admin_credentials_configured, verify_admin_credentials
 from database import SubjectConflictError
+from edf_processor import compute_subject_metrics
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 
 # One shared backend instance (loads the workbooks once at startup).
 BACKEND = EEGBackend(load_config())
 MAX_REQUEST_BYTES = 10_000_000
+MAX_EDF_UPLOAD_BYTES = 1_000_000_000
 SESSION_COOKIE = "eeg_admin_session"
 SESSION_MAX_AGE = 8 * 60 * 60
 SESSIONS = {}
@@ -120,6 +126,74 @@ class Handler(BaseHTTPRequestHandler):
         if length > max_bytes:
             raise ValueError("Request exceeds the upload size limit.")
         return json.loads(self.rfile.read(length).decode("utf-8"))
+
+    def _read_edf_upload(self, temporary_directory):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError as exc:
+            raise ValueError("Invalid upload size.") from exc
+        if length <= 0 or length > MAX_EDF_UPLOAD_BYTES:
+            raise ValueError("Missing or oversized EDF upload.")
+
+        content_type = self.headers.get("Content-Type", "")
+        if content_type.split(";", 1)[0].strip().casefold() != "multipart/form-data":
+            raise ValueError("Expected multipart subject information and EDF files.")
+        headers = (
+            f"Content-Type: {content_type}\r\n"
+            "MIME-Version: 1.0\r\n\r\n"
+        ).encode("ascii")
+        body = self.rfile.read(length)
+        if len(body) != length:
+            raise ValueError("The EDF upload was incomplete.")
+        message = BytesParser(policy=policy.default).parsebytes(headers + body)
+        if not message.is_multipart():
+            raise ValueError("Expected multipart subject information and EDF files.")
+
+        info = None
+        replace = False
+        edf_paths = []
+        seen_fields = set()
+        for part in message.iter_parts():
+            if part.get_content_disposition() != "form-data":
+                continue
+            field_name = part.get_param(
+                "name", header="content-disposition"
+            )
+            filename = part.get_filename()
+            if field_name == "edf_files":
+                if not filename:
+                    continue
+                if os.path.splitext(filename)[1].casefold() != ".edf":
+                    raise ValueError(f"{filename} is not an EDF file.")
+                payload = part.get_payload(decode=True) or b""
+                path = os.path.join(
+                    temporary_directory, f"{len(edf_paths) + 1:03d}.edf"
+                )
+                with open(path, "wb") as recording:
+                    recording.write(payload)
+                edf_paths.append(path)
+                continue
+
+            if filename:
+                raise ValueError("Unexpected uploaded file field.")
+            if field_name not in {"info", "replace"} or field_name in seen_fields:
+                raise ValueError("Unexpected or duplicate subject upload field.")
+            seen_fields.add(field_name)
+            value = (part.get_payload(decode=True) or b"").decode("utf-8")
+            if field_name == "info":
+                info = json.loads(value)
+                if not isinstance(info, dict):
+                    raise ValueError("Expected subject information.")
+            elif value.casefold() in {"true", "false"}:
+                replace = value.casefold() == "true"
+            else:
+                raise ValueError("The replace option must be a boolean.")
+
+        if info is None:
+            raise ValueError("Expected subject information.")
+        if not edf_paths:
+            raise ValueError("Upload at least one EDF recording.")
+        return info, replace, edf_paths
 
     def _check_mutation_origin(self):
         host_header = self.headers.get("Host", "").casefold()
@@ -357,15 +431,27 @@ class Handler(BaseHTTPRequestHandler):
             if not self._authorize_mutation():
                 return
             if path == "/api/subjects":
-                self._send_json(
-                    {
-                        "error": (
-                            "EDF files must be processed by the local processor. "
-                            "Submit locally computed metrics to /api/subjects/metrics."
-                        )
-                    },
-                    status=410,
-                )
+                _set_operation_progress(operation_id, "Receiving EDF files")
+                with tempfile.TemporaryDirectory(prefix="eegviz-edf-") as temporary_directory:
+                    info, replace, edf_paths = self._read_edf_upload(
+                        temporary_directory
+                    )
+                    BACKEND.validate_subject_creation(info, replace=replace)
+                    metrics = compute_subject_metrics(
+                        edf_paths,
+                        lambda message: _set_operation_progress(
+                            operation_id, message
+                        ),
+                    )
+                    result = BACKEND.create_subject_from_metrics(
+                        info,
+                        metrics,
+                        replace=replace,
+                        progress_callback=lambda message: _set_operation_progress(
+                            operation_id, message
+                        ),
+                    )
+                self._send_json(result)
                 return
             if path != "/api/subjects/metrics":
                 self.send_error(404, "Not found")
@@ -422,29 +508,45 @@ class Handler(BaseHTTPRequestHandler):
             elif len(parts) == 3:
                 old_name = unquote(parts[2])
                 content_type = self.headers.get("Content-Type", "").split(";", 1)[0]
-                if content_type.strip().casefold() != "application/json":
+                if content_type.strip().casefold() == "multipart/form-data":
+                    _set_operation_progress(operation_id, "Receiving EDF files")
+                    with tempfile.TemporaryDirectory(prefix="eegviz-edf-") as temporary_directory:
+                        info, _, edf_paths = self._read_edf_upload(
+                            temporary_directory
+                        )
+                        metrics = compute_subject_metrics(
+                            edf_paths,
+                            lambda message: _set_operation_progress(
+                                operation_id, message
+                            ),
+                        )
+                        result = BACKEND.update_subject_from_metrics(
+                            old_name,
+                            info,
+                            metrics,
+                            progress_callback=lambda message: _set_operation_progress(
+                                operation_id, message
+                            ),
+                        )
+                elif content_type.strip().casefold() == "application/json":
+                    payload = self._read_json(max_bytes=1_000_000)
+                    if not isinstance(payload, dict) or not isinstance(payload.get("info"), dict):
+                        raise ValueError("Expected subject information.")
+                    if set(payload) != {"info"}:
+                        raise ValueError("Unexpected fields in subject information.")
+                    result = BACKEND.update_subject(
+                        old_name,
+                        payload["info"],
+                        progress_callback=lambda message: _set_operation_progress(
+                            operation_id, message
+                        ),
+                    )
+                else:
                     self._send_json(
-                        {
-                            "error": (
-                                "EDF files are not accepted by this server. "
-                                "Send JSON subject information or use the local processor."
-                            )
-                        },
+                        {"error": "Expected JSON subject information or multipart EDF files."},
                         status=415,
                     )
                     return
-                payload = self._read_json(max_bytes=1_000_000)
-                if not isinstance(payload, dict) or not isinstance(payload.get("info"), dict):
-                    raise ValueError("Expected subject information.")
-                if set(payload) != {"info"}:
-                    raise ValueError("Unexpected fields in subject information.")
-                result = BACKEND.update_subject(
-                    old_name,
-                    payload["info"],
-                    progress_callback=lambda message: _set_operation_progress(
-                        operation_id, message
-                    ),
-                )
             else:
                 self.send_error(404, "Not found")
                 return
